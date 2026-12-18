@@ -153,6 +153,9 @@ func (s *Session) Apply(absPath, content string) bool {
     s.prog.Checker = checker
     s.prog.checkerRelease = release
     s.prog.Host = newHost
+    s.prog.pluginsApplied = false
+    s.prog.pluginsApplyErr = nil
+    s.prog.plugins.resetGeneration()
     e2etrace.Program("program-load-outcome", "driver-update", "facade-installed", reused, newProg)
   }
   return reused

@@ -7,8 +7,10 @@ import (
   "io"
   "os"
   "path/filepath"
+  "sort"
   "strings"
 
+  shimast "github.com/microsoft/typescript-go/shim/ast"
   shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
   shimprinter "github.com/microsoft/typescript-go/shim/printer"
   shimtspath "github.com/microsoft/typescript-go/shim/tspath"
@@ -295,7 +297,10 @@ func RunBuildWithIO(args []string, stdout, stderr io.Writer) int {
     opts.quiet = false // --verbose overrides the default --quiet=true
   }
   if !opts.quiet {
-    fmt.Fprintf(opts.stdout, "// ttsc utility: plugins=%d emit=%v\n", len(entries), !opts.noEmit)
+    // The header and the "  + <path>" list below are the summary shape ttsc's
+    // build lane (cmd/ttsc/build.go) and ttsc-typia print, so a caller that
+    // reads the emitted files from --verbose reads this lane the same way.
+    fmt.Fprintf(opts.stdout, "// ttsc utility: tsconfig=%s cwd=%s emit=%v plugins=%d\n", opts.tsconfig, opts.cwd, !opts.noEmit, len(entries))
   }
   writeFile, finishPreamble := makeSourcePreambleWriteFile(prog)
   var snapshot func() map[string][]string
@@ -345,6 +350,18 @@ func RunBuildWithIO(args []string, stdout, stderr io.Writer) int {
   }
   if !opts.quiet {
     fmt.Fprintf(opts.stdout, "// ttsc utility: emitted=%d files\n", len(emittedFiles))
+    listed := make([]string, 0, len(emittedFiles))
+    for fileName := range emittedFiles {
+      listed = append(listed, fileName)
+    }
+    sort.Strings(listed)
+    for _, fileName := range listed {
+      rel := fileName
+      if relative, err := filepath.Rel(opts.cwd, fileName); err == nil {
+        rel = relative
+      }
+      fmt.Fprintln(opts.stdout, "  +", rel)
+    }
     driver.WriteEnvironmentInputsSummary(opts.stdout, "// ttsc utility: ", prog)
   }
   return 0
@@ -444,16 +461,34 @@ func transformProject(opts hostOptions) (int, *driver.Program) {
       fmt.Fprintln(opts.stderr, err)
       diags = append(diags, driver.Diagnostic{Message: err.Error()})
       hasErrors = true
+    } else if linkedTransforms, err := prog.LinkedEmitTransforms(); err != nil {
+      fmt.Fprintln(opts.stderr, err)
+      diags = append(diags, driver.Diagnostic{Message: err.Error()})
+      hasErrors = true
     } else {
       out.SourceMaps = map[string]json.RawMessage{}
       for _, file := range prog.SourceFiles() {
+        var ec *shimprinter.EmitContext
+        target := file
+        if len(linkedTransforms) != 0 {
+          ec = shimprinter.NewEmitContext()
+          for _, transform := range linkedTransforms {
+            if transform == nil {
+              continue
+            }
+            if next := transform(ec, target); next != nil {
+              target = next
+            }
+          }
+          shimast.SetParentInChildrenUnset(target.AsNode())
+        }
         // The map carries the source text it was generated from, so a
         // consumer can tell whether it describes the text it was handed.
         text, sourceMap := shimprinter.EmitSourceFileWithSourceMap(
           shimprinter.PrinterOptions{InlineSources: true},
           shimprinter.PrintHandlers{},
-          nil,
-          file,
+          ec,
+          target,
         )
         key := apiOutputKey(opts.cwd, string(file.FileName()))
         out.TypeScript[key] = text

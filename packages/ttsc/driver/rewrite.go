@@ -204,6 +204,9 @@ func (p *Program) EmitAllRaw(writeFile shimcompiler.WriteFile) (*shimcompiler.Em
   result := p.emitProgram(shimcompiler.EmitOptions{
     WriteFile: wf,
   })
+  if err := p.listHostOutputs(result, writeFile); err != nil {
+    return result, p.convertProgramDiagnostics(result.Diagnostics), err
+  }
   return result, p.convertProgramDiagnostics(result.Diagnostics), nil
 }
 
@@ -271,7 +274,54 @@ func (p *Program) emit(rs *RewriteSet, target *ast.SourceFile, writeFile shimcom
   }
 
   result := p.emitProgram(shimcompiler.TargetedEmitOptions(target, wf))
+  if target == nil {
+    if err := p.listHostOutputs(result, writeFile); err != nil {
+      return result, p.convertProgramDiagnostics(result.Diagnostics), err
+    }
+  }
   return result, p.convertProgramDiagnostics(result.Diagnostics), nil
+}
+
+// listHostOutputs hands the files linked plugins reported writing beside a
+// whole-program emit's outputs to writeFile and lists them among the result's
+// EmittedFiles, unless the emit wrote nothing (noEmit, or noEmitOnError
+// withholding a failed program).
+func (p *Program) listHostOutputs(result *shimcompiler.EmitResult, writeFile shimcompiler.WriteFile) error {
+  if result == nil || result.EmitSkipped || p.TSProgram.Options().NoEmit.IsTrue() {
+    return nil
+  }
+  handed, err := p.writeHostOutputs(writeFile)
+  // EmittedFiles holds the compiler's rooted paths: a string on TypeScript 7.0
+  // and a typed path on 7.1, so each handed name is converted through the shim.
+  for _, file := range handed {
+    result.EmittedFiles = append(result.EmittedFiles, shimtspath.RootedFilePathFromAbsolute(file))
+  }
+  return err
+}
+
+// writeHostOutputs hands each file a linked plugin reported writing beside the
+// compiler's outputs (PluginContext.ReportHostOutput) to writeFile, with its
+// bytes as they are now, after the compiler's own outputs, so a host lists it
+// with them. It answers the files handed, and fails on one it cannot read: a
+// plugin reported an output it did not leave.
+func (p *Program) writeHostOutputs(writeFile shimcompiler.WriteFile) ([]string, error) {
+  var handed []string
+  for _, file := range p.plugins.outputs.list() {
+    text, err := os.ReadFile(file)
+    if err != nil {
+      return handed, fmt.Errorf("ttsc driver: a linked plugin reported the host output %s, which cannot be read: %w", file, err)
+    }
+    if writeFile != nil {
+      err = writeFile(shimtspath.RootedFilePathFromAbsolute(file), string(text), nil)
+    } else {
+      err = DefaultWriteFile(file, string(text))
+    }
+    if err != nil {
+      return handed, err
+    }
+    handed = append(handed, file)
+  }
+  return handed, nil
 }
 
 // emitProgram runs one whole-program or single-file emit, taking tsgo's
@@ -317,22 +367,28 @@ func (p *Program) emitsBuildInfo() bool {
 }
 
 // DefaultWriteFile is the default disk writer used when EmitAll's caller does not
-// supply a custom WriteFile callback. Existing files are normally truncated; a
-// watch child setting TTSC_WATCH_WRITE_IF_CHANGED=1 preserves byte-identical
-// regular output files instead. A failed write can leave partial output.
-// Requested creation modes are subject to the native platform and umask, and
-// do not replace existing file permissions.
+// supply a custom WriteFile callback. Existing files are normally truncated,
+// which a caller that finds stale outputs by file identity relies on: one that
+// removes each outDir file the emit did not touch (smoo's typescript-emit
+// executor through nx-plugin 0.7.9) would otherwise remove every unchanged
+// output. A watch child setting TTSC_WATCH_WRITE_IF_CHANGED=1, or a caller that
+// prunes its outDir by the emitted-file list and sets TTSC_WRITE_IF_CHANGED=1,
+// preserves byte-identical regular output files instead, inode and mtime
+// included: rewriting identical bytes is file churn every copy-on-write clone of
+// the output pays for. A failed write can leave partial output. Requested
+// creation modes are subject to the native platform and umask, and do not
+// replace existing file permissions.
 //
-// @evidence contracts/common.md#principled-implementation The watch-only opt-in compares an existing writable regular output before deciding whether native writing is needed; all other writes use the original directory and file operations.
+// @evidence contracts/common.md#principled-implementation An opted-in emit compares an existing writable regular output before deciding whether native writing is needed; all other writes use the original directory and file operations.
 // @evidence contracts/common.md#clear-and-simple-design One opt-in decision selects the unchanged-output check or the original writer.
 // @evidence contracts/common.md#prohibited-implementation-shortcuts Native file identity and bytes decide whether to skip; unknown state falls back to the original writer and its errors.
-// @evidence contracts/common.md#meaningful-documentation Native prose states normal truncation, watch opt-in, partial failure and permission behavior.
+// @evidence contracts/common.md#meaningful-documentation Native prose states normal truncation, who relies on it, both opt-ins, partial failure and permission behavior.
 // @evidence contracts/portability.md#os-neutral-implementation filepath.Dir, os.MkdirAll and os.WriteFile preserve native path and permission behavior; the optional check uses native file identity rather than path spelling.
-// @evidence contracts/performance.md#efficient-algorithms Normal writes retain one directory creation and file write. Watch writes add metadata and streamed comparison of up to the existing output size, then write only when content differs or safe comparison fails; no prior-output cache is retained.
+// @evidence contracts/performance.md#efficient-algorithms Normal writes retain one directory creation and file write. Opted-in writes add metadata and streamed comparison of up to the existing output size, then write only when content differs or safe comparison fails; no prior-output cache is retained.
 // @evidenceExclude contracts/performance.md#reuse-equivalent-work Each emit write is requested independently; this writer owns no cross-emit reuse coordinator.
 // @evidence contracts/performance.md#bound-retention-and-release-resources The optional comparison closes its one read/write handle before return or fallback; os.WriteFile owns and closes the later write handle. No output buffer or handle survives this call, while created directories and partial or completed files remain on disk.
 func DefaultWriteFile(fileName, text string) error {
-  return writeFileWithWatchMode(fileName, text, os.Getenv("TTSC_WATCH_WRITE_IF_CHANGED") == "1")
+  return writeFileWithWatchMode(fileName, text, os.Getenv("TTSC_WATCH_WRITE_IF_CHANGED") == "1" || os.Getenv("TTSC_WRITE_IF_CHANGED") == "1")
 }
 
 func defaultWriteFile(fileName, text string) error {

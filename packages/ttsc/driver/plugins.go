@@ -163,6 +163,11 @@ type PluginContext struct {
   // Entry is this registration's JSON-decoded manifest value.
   Entry PluginEntry
 
+  // Program is the loaded compiler Program for hooks bound to a Program
+  // generation (ProgramPlugin, EmitTransformPlugin, DiagnosticPlugin), or nil
+  // for pre-load hooks such as SourcePreamblePlugin.
+  Program *Program
+
   // Tsconfig names the compiler configuration selected for this project.
   Tsconfig string
 
@@ -177,6 +182,7 @@ type PluginContext struct {
   reportFileComplete             func(string)
   reportEveryFileComplete        func()
   readEnvironment                func(string) (string, bool)
+  reportHostOutput               func(string)
   reportWorkspaceChecks          func(string, []string, map[string]string)
   reportLinkedCheckInputProof    func(LinkedCheckInputProof)
   checkState                     *any
@@ -308,6 +314,24 @@ func (ctx PluginContext) Env(name string) (string, bool) {
     return os.LookupEnv(name)
   }
   return ctx.readEnvironment(name)
+}
+
+// ReportHostOutput declares a file this hook wrote beside the compiler's
+// outputs, such as a census or a manifest in outDir. A later emit of this
+// generation hands the file's bytes as they are then to the host's writer,
+// after the compiler's own outputs, so every host lists it with them: a caller
+// that keeps exactly the files an emit lists (a build that prunes its outDir by
+// that list) keeps it too. A relative file is resolved against Cwd. An emit
+// fails when a reported file cannot be read. A context without a driver
+// callback ignores the report.
+func (ctx PluginContext) ReportHostOutput(file string) {
+  if ctx.reportHostOutput == nil || strings.TrimSpace(file) == "" {
+    return
+  }
+  if !filepath.IsAbs(file) {
+    file = filepath.Join(ctx.Cwd, file)
+  }
+  ctx.reportHostOutput(filepath.Clean(file))
 }
 
 // ReportHostInputHash declares the exact file state consumed by a native
@@ -659,11 +683,29 @@ type EmitTransformPlugin interface {
   EmitTransform(PluginContext) (PluginTransform, error)
 }
 
+// DiagnosticPlugin is a linked plugin whose ProgramPlugin lowers a construct
+// the stock checker refuses, a dialect its compiles admit: a source spelling
+// the plugin rewrites before emit or a transform's output, which TypeScript has
+// no grammar for. The checker judges the parse tree before any ProgramPlugin
+// applies, so its refusal of such a construct names nothing the output holds,
+// and every lane that gates on the program's diagnostics (check, emit, a
+// transform) would refuse the dialect it was built to compile.
+// LoweredDiagnostics names those refusals among the diagnostics it is given;
+// the driver drops exactly the ones it names that it gave, and reports every
+// other diagnostic as it would without the plugin.
+type DiagnosticPlugin interface {
+  // LoweredDiagnostics returns the diagnostics, among those given, whose cause
+  // this plugin's ProgramPlugin removes. It reads the parse tree the checker
+  // judged, before any ProgramPlugin applies.
+  LoweredDiagnostics(*Program, PluginContext, []*shimast.Diagnostic) []*shimast.Diagnostic
+}
+
 type linkedPluginState struct {
   cwd              string
   declarations     *pluginFileDeclarations
   entries          []PluginEntry
   inputs           *pluginHostInputScopes
+  outputs          *pluginHostOutputs
   transformScopes  *linkedTransformProjects
   tsconfig         string
   checkDiagnostics string
@@ -1032,16 +1074,22 @@ func ParsePluginEntries(input string) ([]PluginEntry, error) {
   return entries, nil
 }
 
-func loadLinkedPluginState(cwd, tsconfigPath string, prepared *[]PluginEntry) (linkedPluginState, error) {
+func loadLinkedPluginState(cwd, tsconfigPath string, prepared *[]PluginEntry, overrideJSON string) (linkedPluginState, error) {
   state := linkedPluginState{
     cwd:          cwd,
     declarations: newPluginFileDeclarations(),
     inputs:       newPluginHostInputScopes(),
+    outputs:      newPluginHostOutputs(),
     tsconfig:     tsconfigPath,
   }
   var err error
   if prepared != nil {
     state.entries = *prepared
+  } else if trimmed := strings.TrimSpace(overrideJSON); trimmed != "" {
+    state.entries, err = ParsePluginEntries(trimmed)
+    if err != nil {
+      return linkedPluginState{}, fmt.Errorf("ttsc driver: invalid LoadProgramOptions.LinkedPluginsJSON: %w", err)
+    }
   } else {
     state.entries, err = ParsePluginEntries(os.Getenv(LinkedPluginsEnv))
     if err != nil {
@@ -1072,7 +1120,7 @@ func (state linkedPluginState) sourcePreamble() (string, error) {
     if !ok {
       continue
     }
-    text, err := preamble.SourcePreamble(state.contextAt(index, entry))
+    text, err := preamble.SourcePreamble(state.contextAt(index, entry, nil))
     if err != nil {
       return "", err
     }
@@ -1096,7 +1144,7 @@ func (state linkedPluginState) apply(prog *Program) error {
     if !ok {
       continue
     }
-    if err := transform.ApplyProgram(prog, state.contextAt(index, entry)); err != nil {
+    if err := transform.ApplyProgram(prog, state.contextAt(index, entry, prog)); err != nil {
       return err
     }
   }
@@ -1123,7 +1171,7 @@ func (state linkedPluginState) check(prog *Program) error {
       return fmt.Errorf("ttsc driver: linked plugin entry %d was requested but no linked plugin registered at that position", index)
     }
     if checking, ok := plugin.(CheckingProgramPlugin); ok {
-      if err := checking.CheckProgram(prog, state.contextWithInputs(index, entry, state.inputs.newScope(checkingHook))); err != nil {
+      if err := checking.CheckProgram(prog, state.contextWithInputs(index, entry, state.inputs.newScope(checkingHook), prog)); err != nil {
         return err
       }
       continue
@@ -1132,7 +1180,7 @@ func (state linkedPluginState) check(prog *Program) error {
     if !ok {
       continue
     }
-    if err := transform.ApplyProgram(prog, state.contextAt(index, entry)); err != nil {
+    if err := transform.ApplyProgram(prog, state.contextAt(index, entry, prog)); err != nil {
       return err
     }
   }
@@ -1160,7 +1208,7 @@ func (state *linkedPluginState) diagnostics(prog *Program) []Diagnostic {
     }
     plugin, ok := state.pluginAt(index)
     if checker, compatible := plugin.(linkedDiagnosticPlugin); ok && compatible {
-      context := state.contextWithInputs(index, entry, state.inputs.newScope(diagnosticHook))
+      context := state.contextWithInputs(index, entry, state.inputs.newScope(diagnosticHook), prog)
       if state.checkState == nil {
         state.checkState = make([]any, len(state.entries))
       }
@@ -1276,7 +1324,7 @@ func (state linkedPluginState) emitTransforms(program *Program, host []PluginTra
     if !ok {
       continue
     }
-    context := state.contextAt(index, entry)
+    context := state.contextAt(index, entry, program)
     project := -1
     if state.transformScopes != nil {
       project = state.transformScopes.Entries[index]
@@ -1305,6 +1353,52 @@ func (state linkedPluginState) emitTransforms(program *Program, host []PluginTra
   return out, nil
 }
 
+// dropLoweredDiagnostics splits in into the diagnostics it keeps and the ones a
+// registered DiagnosticPlugin names as lowered, which it withdraws. Each plugin
+// is asked, in registration order, about what the plugins before it kept; a
+// diagnostic it names that it was not given is ignored, so a plugin can only
+// withdraw a diagnostic, never add one. An entry with no registration is
+// skipped here: apply reports it.
+func (state linkedPluginState) dropLoweredDiagnostics(prog *Program, in []*shimast.Diagnostic) (kept, withdrawn []*shimast.Diagnostic) {
+  kept = in
+  for index, entry := range state.entries {
+    if len(kept) == 0 {
+      break
+    }
+    plugin, ok := state.pluginAt(index)
+    if !ok {
+      continue
+    }
+    judge, ok := plugin.(DiagnosticPlugin)
+    if !ok {
+      continue
+    }
+    lowered := map[*shimast.Diagnostic]struct{}{}
+    for _, diagnostic := range judge.LoweredDiagnostics(prog, state.contextAt(index, entry, prog), kept) {
+      lowered[diagnostic] = struct{}{}
+    }
+    if len(lowered) == 0 {
+      continue
+    }
+    next := make([]*shimast.Diagnostic, 0, len(kept))
+    for _, diagnostic := range kept {
+      if _, drop := lowered[diagnostic]; drop {
+        withdrawn = append(withdrawn, diagnostic)
+      } else {
+        next = append(next, diagnostic)
+      }
+    }
+    kept = next
+  }
+  return kept, withdrawn
+}
+
+// RegisteredPlugins returns a copy of the registered linked plugins in init()
+// order so host binaries that link plugins directly can invoke them by package.
+func RegisteredPlugins() []any {
+  return append([]any(nil), pluginRegistry...)
+}
+
 // registeredPlugin returns the plugin registered at position index, or
 // (nil, false) when the index is out of range. Registration order matches
 // the order of linked Go init() calls.
@@ -1324,15 +1418,22 @@ func registeredPlugin(index int) (any, bool) {
 // and program hooks are the same plugin's claim and must not be attributed
 // separately. Environment reads go to the generation ledger, which fixes one
 // value per name for every hook.
-func (state linkedPluginState) contextAt(index int, entry PluginEntry) PluginContext {
-  return state.contextWithInputs(index, entry, state.inputs.newScope(programHook))
+func (state *linkedPluginState) resetGeneration() {
+  state.declarations = newPluginFileDeclarations()
+  state.inputs = newPluginHostInputScopes()
+  state.outputs = newPluginHostOutputs()
 }
 
-func (state linkedPluginState) contextWithInputs(index int, entry PluginEntry, inputs *pluginHostInputs) PluginContext {
+func (state linkedPluginState) contextAt(index int, entry PluginEntry, prog *Program) PluginContext {
+  return state.contextWithInputs(index, entry, state.inputs.newScope(programHook), prog)
+}
+
+func (state linkedPluginState) contextWithInputs(index int, entry PluginEntry, inputs *pluginHostInputs, prog *Program) PluginContext {
   declaration := state.declarations.forPlugin(index)
   return PluginContext{
     Cwd:                            state.cwd,
     Entry:                          entry,
+    Program:                        prog,
     Tsconfig:                       state.tsconfig,
     reportHostInput:                inputs.add,
     reportHostInputHash:            inputs.addHash,
@@ -1345,7 +1446,43 @@ func (state linkedPluginState) contextWithInputs(index int, entry PluginEntry, i
     reportFileComplete:             declaration.addComplete,
     reportEveryFileComplete:        declaration.completeEveryFile,
     readEnvironment:                state.inputs.readEnvironment,
+    reportHostOutput:               state.outputs.add,
   }
+}
+
+// pluginHostOutputs keeps the files linked plugins reported writing beside the
+// compiler's outputs in this generation (ReportHostOutput), each once, in the
+// order first reported.
+type pluginHostOutputs struct {
+  mu    sync.Mutex
+  seen  map[string]struct{}
+  files []string
+}
+
+func newPluginHostOutputs() *pluginHostOutputs {
+  return &pluginHostOutputs{seen: map[string]struct{}{}}
+}
+
+func (outputs *pluginHostOutputs) add(file string) {
+  if outputs == nil {
+    return
+  }
+  outputs.mu.Lock()
+  defer outputs.mu.Unlock()
+  if _, ok := outputs.seen[file]; ok {
+    return
+  }
+  outputs.seen[file] = struct{}{}
+  outputs.files = append(outputs.files, file)
+}
+
+func (outputs *pluginHostOutputs) list() []string {
+  if outputs == nil {
+    return nil
+  }
+  outputs.mu.Lock()
+  defer outputs.mu.Unlock()
+  return append([]string(nil), outputs.files...)
 }
 
 // hostInputs returns the exact native configuration inputs reported in this

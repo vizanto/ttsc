@@ -8,6 +8,7 @@ import (
   "os"
   "strings"
 
+  shimast "github.com/microsoft/typescript-go/shim/ast"
   shimprinter "github.com/microsoft/typescript-go/shim/printer"
   shimtspath "github.com/microsoft/typescript-go/shim/tspath"
 
@@ -218,10 +219,33 @@ func buildServeCache(opts hostOptions) (map[string]string, *driver.Program, bool
     _ = prog.Close()
     return nil, nil, false
   }
+  linkedTransforms, err := prog.LinkedEmitTransforms()
+  if err != nil {
+    fmt.Fprintln(os.Stderr, err)
+    _ = prog.Close()
+    return nil, nil, false
+  }
   printer := shimprinter.NewPrinter(shimprinter.PrinterOptions{}, shimprinter.PrintHandlers{}, nil)
   cache := map[string]string{}
   for _, file := range prog.SourceFiles() {
-    cache[apiOutputKey(opts.cwd, string(file.FileName()))] = shimprinter.EmitSourceFile(printer, file)
+    key := apiOutputKey(opts.cwd, string(file.FileName()))
+    if len(linkedTransforms) == 0 {
+      cache[key] = shimprinter.EmitSourceFile(printer, file)
+      continue
+    }
+    ec := shimprinter.NewEmitContext()
+    target := file
+    for _, transform := range linkedTransforms {
+      if transform == nil {
+        continue
+      }
+      if next := transform(ec, target); next != nil {
+        target = next
+      }
+    }
+    shimast.SetParentInChildrenUnset(target.AsNode())
+    filePrinter := shimprinter.NewPrinter(shimprinter.PrinterOptions{}, shimprinter.PrintHandlers{}, ec)
+    cache[key] = shimprinter.EmitSourceFile(filePrinter, target)
   }
   if opts.observationsIncomplete != nil {
     *opts.observationsIncomplete = prog.PluginObservationsIncomplete()

@@ -41,7 +41,7 @@ func (state linkedPluginState) sourceTransforms() []sourceTransformPlugin {
 func (p *Program) projectSources() error {
   files := p.sourceFilesRaw()
   for index, plugin := range p.sourceTransforms {
-    project, err := plugin.SourceTransform(p.plugins.contextAt(index, p.plugins.entries[index]))
+    project, err := plugin.SourceTransform(p.plugins.contextAt(index, p.plugins.entries[index], p))
     if err != nil {
       return err
     }

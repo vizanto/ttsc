@@ -56,6 +56,11 @@ func (e *PluginEmitError) Error() string {
 }
 
 func (p *Program) pluginEmitDiagnostics(phase string, raw []*shimast.Diagnostic) ([]Diagnostic, error) {
+  raw = filterDiagnostics(raw)
+  raw, withdrawn := p.plugins.dropLoweredDiagnostics(p, raw)
+  if err := p.recordWithdrawnDiagnostics(withdrawn); err != nil {
+    return nil, err
+  }
   diagnostics := p.convertProgramDiagnostics(raw)
   if CountErrors(diagnostics) == 0 {
     return diagnostics, nil

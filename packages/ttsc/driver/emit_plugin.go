@@ -312,8 +312,13 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
   }
   // noEmit returned above, so this applies exactly noEmitOnError's
   // whole-program diagnostic gate.
+  preEmitWithdrawn := false
   if result := handleNoEmit(context.Background(), p.TSProgram); result != nil {
-    return p.pluginEmitDiagnostics("pre-emit checking", result.Diagnostics)
+    diagnostics, err := p.pluginEmitDiagnostics("pre-emit checking", result.Diagnostics)
+    if err != nil || len(diagnostics) != 0 {
+      return diagnostics, err
+    }
+    preEmitWithdrawn = true
   }
   if !selected.active {
     correctSourceMap := p.NewSourceMapCorrector()
@@ -437,9 +442,16 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
   // that has no declarations to write at all.
   if !options.GetEmitDeclarations() && !p.emitsBuildInfo() {
     if result := handleNoEmit(context.Background(), p.TSProgram); result != nil {
-      return p.pluginEmitDiagnostics("JavaScript emit", result.Diagnostics)
+      diagnostics, err := p.pluginEmitDiagnostics("JavaScript emit", result.Diagnostics)
+      if err != nil || len(diagnostics) != 0 {
+        return diagnostics, err
+      }
     }
-    return nil, output.flush()
+    if err := output.flush(); err != nil {
+      return nil, err
+    }
+    _, err := p.writeHostOutputs(writeFile)
+    return nil, err
   }
 
   // What the build information this pass writes does and does not claim.
@@ -458,25 +470,32 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
   // `shimcompiler.EmitFreshWithBuildInfo`), so this asymmetry costs a ttsc
   // rebuild nothing.
   var wfMu sync.Mutex
-  result := p.emitProgram(shimcompiler.EmitOptions{
-    EmitOnly: shimcompiler.EmitOnlyDts,
-    WriteFile: func(fileName shimtspath.RootedFilePath, text string, data *shimcompiler.WriteFileData) error {
-      wfMu.Lock()
-      defer wfMu.Unlock()
-      if p.outputEscapesOutDir(fileName) {
-        if data != nil {
-          data.SkippedDtsWrite = true
+  result := func() *shimcompiler.EmitResult {
+    if preEmitWithdrawn && options.NoEmitOnError.IsTrue() {
+      prevNoEmitOnError := options.NoEmitOnError
+      options.NoEmitOnError = shimcore.TSFalse
+      defer func() { options.NoEmitOnError = prevNoEmitOnError }()
+    }
+    return p.emitProgram(shimcompiler.EmitOptions{
+      EmitOnly: shimcompiler.EmitOnlyDts,
+      WriteFile: func(fileName shimtspath.RootedFilePath, text string, data *shimcompiler.WriteFileData) error {
+        wfMu.Lock()
+        defer wfMu.Unlock()
+        if p.outputEscapesOutDir(fileName) {
+          if data != nil {
+            data.SkippedDtsWrite = true
+          }
+          return nil
         }
-        return nil
-      }
-      corrected, err := correctSourceMap(string(fileName), text)
-      if err != nil {
-        return err
-      }
-      text = corrected
-      return output.write(fileName, text, data)
-    },
-  })
+        corrected, err := correctSourceMap(string(fileName), text)
+        if err != nil {
+          return err
+        }
+        text = corrected
+        return output.write(fileName, text, data)
+      },
+    })
+  }()
   var diagnostics []Diagnostic
   if result != nil && len(result.Diagnostics) != 0 {
     var err error
@@ -485,7 +504,13 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
       return diagnostics, err
     }
   }
-  return diagnostics, output.flush()
+  if err := output.flush(); err != nil {
+    return diagnostics, err
+  }
+  // Files linked plugins reported writing beside these outputs follow them
+  // through the host's writer, so the host lists them too (ReportHostOutput).
+  _, err = p.writeHostOutputs(writeFile)
+  return diagnostics, err
 }
 
 // writePluginEmitOutput writes one artifact of the hand-assembled emit, passing

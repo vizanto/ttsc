@@ -446,6 +446,11 @@ type LoadProgramOptions struct {
   // visible to the program and to incremental UpdateProgram calls.
   FS vfs.FS
 
+  // LinkedPluginsJSON overrides the TTSC_LINKED_PLUGINS_JSON environment
+  // variable for this program load when non-empty. Empty preserves the
+  // default environment-variable lookup unchanged for existing callers.
+  LinkedPluginsJSON string
+
   // OnFailureInputs receives the actual CLI/config input observations if this
   // load exits after observation starts but before a Program is acquired. It
   // runs synchronously once; it does not report a completed source population.
@@ -815,7 +820,7 @@ func loadProgram(cwd, tsconfigPath string, options LoadProgramOptions, allowBatc
   if err != nil {
     return nil, nil, err
   }
-  pluginState, err := loadLinkedPluginState(cwd, tsconfigPath, options.LinkedPlugins)
+  pluginState, err := loadLinkedPluginState(cwd, tsconfigPath, options.LinkedPlugins, options.LinkedPluginsJSON)
   if err != nil {
     return nil, nil, err
   }
@@ -1076,6 +1081,12 @@ func forceEmit(parsed *tsoptions.ParsedCommandLine) {
   options := parsed.ParsedConfig.CompilerOptions
   options.NoEmit = core.TSFalse
   options.EmitDeclarationOnly = core.TSFalse
+  // Match the CLI's --emit override: TypeScript-extension imports must become
+  // JavaScript-extension imports when an analysis-only program is emitted,
+  // including private plugin traversals whose caller discards the output.
+  if options.AllowImportingTsExtensions.IsTrue() {
+    options.RewriteRelativeImportExtensions = core.TSTrue
+  }
 }
 
 // forceNoEmit sets noEmit so the program type-checks without writing files.
@@ -1358,6 +1369,25 @@ func (p *Program) HasMutatingLinkedCheckPlugins() bool {
 // @evidenceExclude contracts/performance.md#bound-retention-and-release-resources No retained state or resource is created.
 func (p *Program) HasLinkedProgramPlugins() bool {
   return p != nil && p.plugins.hasProgramPlugins()
+}
+
+// LinkedEmitTransforms collects the per-file PluginTransform returned by every
+// registered EmitTransformPlugin for this Program generation, in registration
+// order. Hosts that transform and print TypeScript outside
+// EmitWithPluginTransformers use this to run linked per-file transforms without
+// mutating the Program's parsed ASTs.
+func (p *Program) LinkedEmitTransforms() ([]PluginTransform, error) {
+  if p == nil || p.TSProgram == nil {
+    return nil, errors.New("driver: nil program")
+  }
+  selected, err := p.plugins.emitTransforms(p, nil)
+  if err != nil {
+    return nil, err
+  }
+  if len(selected.chains) == 0 {
+    return nil, nil
+  }
+  return selected.chains[0], nil
 }
 
 // PluginHostInputs returns the union of native file paths reported by linked
@@ -1653,6 +1683,13 @@ func (p *Program) diagnostics(files []*ast.SourceFile) []Diagnostic {
     }
   }
   raw = filterDiagnostics(raw)
+  // A linked DiagnosticPlugin withdraws the checker's refusals of the dialect
+  // its ProgramPlugin lowers. It asks about the tree the checker judged, which
+  // the hooks have not mutated yet on every lane that gates on diagnostics.
+  raw, withdrawn := p.plugins.dropLoweredDiagnostics(p, raw)
+  if err := p.recordWithdrawnDiagnostics(withdrawn); err != nil {
+    out = append(out, Diagnostic{Severity: SeverityError, Message: "driver: " + err.Error()})
+  }
   // filterDiagnostics runs first because it resolves a node from the position
   // tsgo recorded, which only makes sense against the tree tsgo parsed. The
   // preamble correction happens inside convertProgramDiagnostics, once the
