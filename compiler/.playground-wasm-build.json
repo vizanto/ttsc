@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "identity": "7d93bb33444374a17d017d59317dd7ebf6f3eb9e9d3047a8789aa87b45e798d9",
+  "artifacts": [
+    {
+      "path": "/home/runner/work/ttsc/ttsc/website/public/compiler/playground.wasm",
+      "type": "file",
+      "sha256": "dd3c4ef72c5685bcd6c55bd97a26d3fa601b4158dc863238146d06b18be1fe64"
+    },
+    {
+      "path": "/home/runner/work/ttsc/ttsc/website/public/compiler/wasm_exec.js",
+      "type": "file",
+      "sha256": "0c949f4996f9a89698e4b5c586de32249c3b69b7baadb64d220073cc04acba14"
+    }
+  ]
+}
