@@ -49,7 +49,11 @@ export namespace CompilerDiagnostics {
     if (typechecked.diagnostics.length === 0) {
       return typechecked.status === 0 ? null : typechecked;
     }
-    const alreadyReported = indexCompilerDiagnostics(failure.diagnostics);
+    const alreadyReported = indexCompilerDiagnostics(
+      failure.withdrawnDiagnostics === undefined
+        ? failure.diagnostics
+        : [...failure.diagnostics, ...failure.withdrawnDiagnostics],
+    );
     const diagnostics = typechecked.diagnostics.filter(
       (diagnostic) => !alreadyReported(diagnostic),
     );

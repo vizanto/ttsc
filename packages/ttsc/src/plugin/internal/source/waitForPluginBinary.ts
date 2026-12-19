@@ -56,30 +56,24 @@ export function waitForPluginBinary(opts: {
     SourceNativeRetirement.assertAvailable(protocolDir);
     const protectedNativeInputs =
       SourceNativeRetirement.isProtected(protocolDir);
-    if (!protectedNativeInputs && fs.existsSync(opts.binaryPath)) {
-      OwnedSynchronousProcess.checkpoint();
-      return { outcome: "published" };
-    }
     const lock = inspectPluginBuildLock(opts.lockDir, true);
     OwnedSynchronousProcess.checkpoint();
-    if (lock.state === "released") {
-      // The holder retired its generation between the binary check above and
-      // this observation. That is a normal release, not abandonment: prefer the
-      // binary when it landed inside that window, otherwise hand the free key
-      // back to the caller. A holder settles its pending native readers before
-      // it releases, so the protection read before the release is stale here;
-      // reading it again adopts the binary instead of building the key again.
-      return !SourceNativeRetirement.isProtected(protocolDir) &&
-        fs.existsSync(opts.binaryPath)
-        ? { outcome: "published" }
-        : { outcome: "released" };
-    }
     if (lock.state === "abandoned") {
       return {
         outcome: "abandoned",
         reason: lock.reason,
         fence: lock.fence,
       };
+    }
+    if (!protectedNativeInputs && fs.existsSync(opts.binaryPath)) {
+      OwnedSynchronousProcess.checkpoint();
+      return { outcome: "published" };
+    }
+    if (lock.state === "released") {
+      return !SourceNativeRetirement.isProtected(protocolDir) &&
+        fs.existsSync(opts.binaryPath)
+        ? { outcome: "published" }
+        : { outcome: "released" };
     }
     const clock = performance.now();
     if (lock.fence.generation !== idle.generation) {

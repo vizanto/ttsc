@@ -4,6 +4,8 @@ import { isSpawnSyncFdExhaustion } from "../../internal/isSpawnSyncFdExhaustion"
 import { spawnSyncResilient } from "../../internal/spawnSyncResilient";
 import { captureProcessOutput } from "./captureProcessOutput";
 import { ensureExecutable } from "./ensureExecutable";
+import { SidecarEnvironment } from "./sharedHost/SidecarEnvironment";
+import { WITHDRAWN_DIAGNOSTICS_PATH_ENV } from "./sharedHost/WITHDRAWN_DIAGNOSTICS_PATH_ENV";
 
 /**
  * Spawn a native binary (or a Node.js script when the path has a JS/TS
@@ -54,8 +56,9 @@ export function spawnNative(
      * inherits a pipe keeps the call waiting until it exits.
      */
     pipe?: boolean;
+    reportWithdrawnDiagnostics?: boolean;
   },
-): SpawnSyncReturns<string | Buffer> {
+): SpawnSyncReturns<string | Buffer> & { withdrawn?: string } {
   const viaNode = /\.(?:[cm]?js|ts)$/i.test(binary);
   const spawnOptions = {
     additionalProjectRoots: options.additionalProjectRoots,
@@ -107,11 +110,17 @@ export function spawnNative(
     options.additionalProjectRoots,
   );
   try {
+    let env = options.env;
+    if (options.reportWithdrawnDiagnostics === true) {
+      env = SidecarEnvironment.merge(options.env ?? process.env);
+      SidecarEnvironment.write(env, WITHDRAWN_DIAGNOSTICS_PATH_ENV, capture.withdrawnPath);
+    }
     const result = spawnSyncResilient(
       viaNode ? process.execPath : binary,
       viaNode ? [binary, ...args] : [...args],
       {
         ...spawnOptions,
+        env,
         stdio: ["ignore", capture.stdoutFd, capture.stderrFd],
       },
       { stderr: capture.stderrPath, stdout: capture.stdoutPath },
@@ -123,7 +132,10 @@ export function spawnNative(
       output: [null, stdout, stderr],
       stderr,
       stdout,
-    } as SpawnSyncReturns<string | Buffer>;
+      ...(options.reportWithdrawnDiagnostics === true
+        ? { withdrawn: capture.readWithdrawn() }
+        : {}),
+    } as SpawnSyncReturns<string | Buffer> & { withdrawn?: string };
   } finally {
     capture.dispose();
   }

@@ -109,8 +109,20 @@ export namespace runtimeBuildEnvironment {
     return UNKEYED.test(name);
   }
 
-  const UNKEYED =
-    process.platform === "win32"
-      ? /^(?:TTSX_RUNTIME_.*|TTSC_EXPLAIN_CACHE|TTSC_E2E_TRACE)$/i
-      : /^(?:TTSX_RUNTIME_.*|TTSC_EXPLAIN_CACHE|TTSC_E2E_TRACE)$/;
+  const UNKEYED_NAMES = [
+    "TTSX_RUNTIME_.*",
+    "TTSC_EXPLAIN_CACHE",
+    "TTSC_E2E_TRACE",
+    "MAKEFLAGS",
+    "CARGO_MAKEFLAGS",
+    "COWSHED_INSTALL_OBSERVED",
+    "DIRENV_DIFF",
+    "DIRENV_WATCHES",
+    "OLDPWD",
+    "SHLVL",
+  ];
+  const UNKEYED = new RegExp(
+    `^(?:${UNKEYED_NAMES.join("|")})$`,
+    process.platform === "win32" ? "i" : "",
+  );
 }

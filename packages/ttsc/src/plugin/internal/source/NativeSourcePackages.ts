@@ -15,6 +15,8 @@ import { PluginContentIdentities } from "./PluginContentIdentities";
 import { PluginLoadAnswers } from "./PluginLoadAnswers";
 import { SourcePluginAdmission } from "./SourcePluginAdmission";
 import { SourcePluginWorkspace } from "./SourcePluginWorkspace";
+import { collectPluginSourceFiles } from "./collectPluginSourceFiles";
+import { copiesPluginSourceEntry } from "./copiesPluginSourceEntry";
 import { ensureExecutableGoToolchain } from "./ensureExecutableGoToolchain";
 import { goToolchainVariables } from "./goToolchainVariables";
 import { pluginSourceDigest } from "./pluginSourceDigest";
@@ -232,6 +234,25 @@ export namespace NativeSourcePackages {
         fenceRoot: scratch,
         retainedPaths: [scratch],
       });
+      const overlay =
+        selection === undefined || opts.proposal === true
+          ? undefined
+          : inPlaceOverlay(moduleRoot, opts.packages, opts.pluginName);
+      if (overlay !== undefined && selection !== undefined)
+        return observeInPlace({
+          opts,
+          env,
+          goBinary,
+          moduleRoot,
+          scratch,
+          overlays,
+          overlay,
+          selection,
+          useOrigin,
+          workspace,
+          workspaceIdentity,
+          sourceRoots,
+        });
       SourcePluginWorkspace.materialize(moduleRoot, scratch);
       // An answer is recorded only for the copy its identity describes: a
       // module edited between the identity reading and the copy observed
@@ -506,6 +527,7 @@ export namespace NativeSourcePackages {
     pluginName: string;
     projectRoot?: string;
     additionalProjectRoots?: readonly string[];
+    overlay?: string;
   }): Package[] {
     const entries = [...new Set(opts.entries)];
     if (entries.length === 0) return [];
@@ -515,6 +537,7 @@ export namespace NativeSourcePackages {
       [
         "list",
         ...GoSourceInputs.BUILD_FLAGS,
+        ...(opts.overlay === undefined ? [] : [`-overlay=${opts.overlay}`]),
         "-find",
         "-e",
         "-json=Dir,Name,GoFiles,CgoFiles,Error",
@@ -547,12 +570,12 @@ export namespace NativeSourcePackages {
     const packages = parse(result.stdout);
     const selected = new Map(
       packages.map((input) => [
-        input.Dir === undefined ? undefined : fs.realpathSync.native(input.Dir),
+        input.Dir === undefined ? undefined : physicalPath(input.Dir),
         input,
       ]),
     );
     return opts.entries.map((entry) => {
-      const dir = fs.realpathSync.native(path.resolve(opts.cwd, entry));
+      const dir = physicalPath(path.resolve(opts.cwd, entry));
       const input = selected.get(dir);
       if (input === undefined)
         throw new Error(`ttsc: Go returned no package metadata for ${dir}`);
@@ -848,5 +871,190 @@ function recallSelection(
     }));
   } catch {
     return undefined;
+  }
+}
+
+function inPlaceOverlay(
+  moduleRoot: string,
+  packages: Parameters<typeof NativeSourcePackages.inspect>[0]["packages"],
+  pluginName: string,
+): Record<string, string> | undefined {
+  const root = path.resolve(moduleRoot);
+  const overlay: Record<string, string> = {};
+  for (const input of packages) {
+    OwnedSynchronousProcess.checkpoint();
+    const target = path.resolve(root, input.entry);
+    if (input.source === undefined) {
+      if (path.relative(root, target).startsWith("..")) return undefined;
+      for (let dir = target; dir !== root; dir = path.dirname(dir))
+        if (!copiesPluginSourceEntry(root, dir)) return undefined;
+      continue;
+    }
+    SourcePluginAdmission.requireContributorPackage(pluginName, {
+      source: input.source,
+      name: input.name ?? "",
+    });
+    if (path.relative(root, target).startsWith("..") || target === root)
+      throw new Error("ttsc: invalid package selection target");
+    if (fs.existsSync(target))
+      throw new Error(`ttsc: package selection target already exists: ${target}`);
+    const files = collectPluginSourceFiles(input.source);
+    if (files.some((file) => path.basename(file) === "go.mod")) return undefined;
+    for (const file of files)
+      overlay[path.join(target, path.relative(input.source, file))] = file;
+  }
+  return overlay;
+}
+
+function observeInPlace(props: {
+  opts: Parameters<typeof NativeSourcePackages.inspect>[0];
+  env: NodeJS.ProcessEnv;
+  goBinary: string;
+  moduleRoot: string;
+  scratch: string;
+  overlays: readonly string[];
+  overlay: Record<string, string>;
+  selection: NonNullable<ReturnType<typeof selectionIdentity>>;
+  useOrigin: boolean;
+  workspace: { value: string; witness: PluginBuildEnvironmentWitness.Record } | undefined;
+  workspaceIdentity: readonly unknown[];
+  sourceRoots: readonly string[];
+}): NativeSourcePackages.Package[] {
+  const {
+    opts,
+    env,
+    goBinary,
+    moduleRoot,
+    scratch,
+    overlays,
+    selection,
+    useOrigin,
+    workspaceIdentity,
+    sourceRoots,
+  } = props;
+  const identity = selection.identity;
+  let workspace = props.workspace;
+  const reader = SourcePluginWorkspace.createGoModReader(
+    goBinary,
+    opts.pluginName,
+    env,
+    opts.readers,
+    opts.identities,
+    opts.projectRoot,
+  );
+  SourcePluginWorkspace.writeGoWork(
+    scratch,
+    overlays,
+    goBinary,
+    opts.pluginName,
+    env,
+    reader,
+    SourcePluginWorkspace.compilerSource(env),
+    opts.projectRoot,
+    sourceRoots,
+    moduleRoot,
+  );
+  let freshWorkspace: ReturnType<typeof GoWorkspaceEnvironment.observe> | undefined;
+  if (!useOrigin && workspace === undefined) {
+    freshWorkspace = GoWorkspaceEnvironment.observe({
+      directory: scratch,
+      env,
+      goBinary,
+      identities: opts.identities,
+      projectRoot: opts.projectRoot,
+    });
+    GoEnvironmentReading.reportRecovery(
+      GoWorkspaceEnvironment.externalWitness(
+        scratch,
+        freshWorkspace.witness,
+        opts.env,
+      ),
+      scratch,
+    );
+    if (freshWorkspace.qualified) workspace = freshWorkspace;
+  }
+  const overlayFile = path.join(scratch, "overlay.json");
+  fs.writeFileSync(
+    overlayFile,
+    JSON.stringify({ Replace: props.overlay }),
+    "utf8",
+  );
+  const observed = NativeSourcePackages.read({
+    cwd: moduleRoot,
+    entries: opts.packages.map((input) => input.entry),
+    env: {
+      ...GoSourceInputs.goBuildEnv(goBinary, undefined, env),
+      GOWORK: path.join(scratch, "go.work"),
+    },
+    goBinary,
+    pluginName: opts.pluginName,
+    projectRoot: opts.projectRoot,
+    additionalProjectRoots: sourceRoots,
+    overlay: overlayFile,
+  });
+  const root = physicalPath(moduleRoot);
+  const relative = observed.map((input) => ({
+    ...input,
+    Dir:
+      input.Dir === undefined
+        ? undefined
+        : path.relative(root, physicalPath(input.Dir)),
+  }));
+  const held =
+    PluginContentIdentities.sourceDirectory(opts.identities, moduleRoot) ===
+      identity.module &&
+    opts.packages.every(
+      (input) =>
+        input.source === undefined ||
+        PluginContentIdentities.sourceDirectory(opts.identities, input.source) ===
+          identity.entries.find((entry) => entry[0] === input.entry)?.[2],
+    );
+  if (
+    held &&
+    observed.every((input) => input.Error === undefined) &&
+    JSON.stringify(overlayDigests(overlays, opts.identities)) ===
+      JSON.stringify(identity.overlays) &&
+    PluginBuildEnvironmentWitness.reusable(selection.witness) &&
+    (useOrigin ||
+      (workspace !== undefined &&
+        PluginBuildEnvironmentWitness.reusable(workspace.witness)))
+  ) {
+    if (freshWorkspace !== undefined)
+      GoWorkspaceEnvironment.remember(
+        opts.identities,
+        workspaceIdentity,
+        scratch,
+        freshWorkspace,
+      );
+    PluginLoadAnswers.write(
+      opts.identities,
+      SELECTION_ANSWER,
+      [identity, workspace?.value ?? null],
+      relative,
+    );
+  }
+  return relative.map((input) => ({
+    ...input,
+    Dir:
+      input.Dir === undefined
+        ? undefined
+        : path.resolve(moduleRoot, input.Dir),
+  }));
+}
+
+function physicalPath(location: string): string {
+  const missing: string[] = [];
+  let current = path.resolve(location);
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(current), ...missing);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      const parent = path.dirname(current);
+      if ((code !== "ENOENT" && code !== "ENOTDIR") || parent === current)
+        throw error;
+      missing.unshift(path.basename(current));
+      current = parent;
+    }
   }
 }

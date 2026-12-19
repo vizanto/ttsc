@@ -55,7 +55,7 @@ import { WorkspaceTransformPlan } from "./WorkspaceTransformPlan";
 import { appendBuildOutput } from "./appendBuildOutput";
 import { isAbsoluteLocalProjectInputPath } from "./isAbsoluteLocalProjectInputPath";
 import { mergeProjectInputSnapshots } from "./mergeProjectInputSnapshots";
-import { normalizeBuildOutput } from "./normalizeBuildOutput";
+import { normalizeBuildOutput, parseCompilerDiagnostics } from "./normalizeBuildOutput";
 import { parseProjectInputSnapshot } from "./parseProjectInputSnapshot";
 import { runExternalEmitProvenance } from "./runExternalEmitProvenance";
 
@@ -902,7 +902,8 @@ export namespace BuildExecution {
   ): TtscBuildResult {
     const result = appendBuildOutput(checked, compiled, execution.projectRoot);
     return compiled.status === 0 ||
-      compiled.typeScriptDiagnosticsReported === true
+      compiled.typeScriptDiagnosticsReported === true ||
+      PluginFailureDiagnostics.transformHostReported(compiled)
       ? result
       : appendTypeScriptDiagnosticsAfterPluginFailure(
           result,
@@ -2174,6 +2175,7 @@ export namespace BuildExecution {
         cwd: execution.projectRoot,
         env,
         encoding: "utf8",
+        reportWithdrawnDiagnostics: true,
       });
       if (
         programFilesReport !== undefined &&
@@ -2194,11 +2196,16 @@ export namespace BuildExecution {
         `${label}: failed to spawn ${plugin.binary}: ${res.error.message}`,
       );
     }
+    const withdrawnDiagnostics = parseCompilerDiagnostics(
+      { stderr: "", stdout: res.withdrawn ?? "" },
+      execution.projectRoot,
+    );
     const captured = {
       processCompletedNormally: res.status !== null && res.signal === null,
       status: res.status ?? 1,
       stdout: outputText(res.stdout),
       stderr: outputText(res.stderr),
+      ...(withdrawnDiagnostics.length === 0 ? {} : { withdrawnDiagnostics }),
     };
     const result =
       diagnosticsToken === undefined

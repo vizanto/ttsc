@@ -224,8 +224,87 @@ export function buildSourcePlugin(opts: {
   }
 }
 
-/** One fresh toolchain reading and its guarded cache admission or build. */
-function buildSourcePluginAttempt(
+export namespace buildSourcePlugin {
+  /**
+   * Download the Go modules one source plugin's build resolves into the
+   * caller's module cache, without building the plugin.
+   */
+  export function downloadModules(
+    opts: Parameters<typeof buildSourcePlugin>[0],
+  ): void {
+    OwnedSynchronousProcess.checkpoint();
+    const env = SidecarEnvironment.merge(opts.env ?? process.env);
+    const sourceDigests = new Map(opts.sourceDigests);
+    const environmentDigests = new Map(opts.environmentDigests);
+    const keyed = keySourceBuild(opts, env, sourceDigests, environmentDigests);
+    const scratchDir = createProjectTempDirectory(
+      `ttsc-plugin-${keyed.originKey}-`,
+      opts.baseDir,
+      [
+        keyed.dir,
+        ...keyed.overlayDirs,
+        ...keyed.contributors.map((input) => input.source),
+      ],
+    );
+    let taskFailure: { error: unknown } | undefined;
+    try {
+      SourceNativeRetirement.register({
+        fenceRoot: scratchDir,
+        retainedPaths: [scratchDir],
+      });
+      OwnedSynchronousProcess.checkpoint();
+      prepareSourceWorkspace(
+        {
+          projectRoot: opts.baseDir,
+          contributors: keyed.contributors,
+          dir: keyed.dir,
+          entry: keyed.entry,
+          env,
+          goBinary: keyed.goBinary,
+          goModReader: keyed.goModReader,
+          keyedDigests: sourceDigests,
+          overlayDirs: keyed.overlayDirs,
+          pluginName: opts.pluginName,
+        },
+        scratchDir,
+      );
+      requireBuildEnvironment(
+        keyed.environmentWitness,
+        opts.pluginName,
+        "module-download",
+      );
+      runGoModDownload(
+        scratchDir,
+        opts.pluginName,
+        keyed.goBinary,
+        env,
+        opts.baseDir,
+      );
+    } catch (error) {
+      taskFailure = { error };
+      throw error;
+    } finally {
+      SourceNativeRetirement.releaseResource(
+        scratchDir,
+        () => {
+          fs.rmSync(scratchDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 100,
+          });
+        },
+        taskFailure,
+      );
+    }
+    for (const [directory, digest] of sourceDigests)
+      opts.sourceDigests?.set(directory, digest);
+    for (const [directory, digest] of environmentDigests)
+      opts.environmentDigests?.set(directory, digest);
+  }
+}
+
+function keySourceBuild(
   opts: Parameters<typeof buildSourcePlugin>[0],
   env: NodeJS.ProcessEnv,
   sourceDigests: Map<string, string>,
@@ -233,12 +312,7 @@ function buildSourcePluginAttempt(
   retainRecoveryWitness?: (
     witness: PluginBuildEnvironmentWitness.Record,
   ) => void,
-): {
-  binary: string;
-  workspaceEnvironment: Parameters<
-    NonNullable<typeof opts.onWorkspaceEnvironment>
-  >[0];
-} {
+) {
   OwnedSynchronousProcess.checkpoint();
   const { dir, entry, source } = resolveSourceBuildTarget(opts);
   const overlayDirs = [
@@ -342,6 +416,58 @@ function buildSourcePluginAttempt(
     });
   }
   if (!unchanged) throw pluginBuildEnvironmentChanged(opts.pluginName);
+  return {
+    compiler,
+    contributors,
+    dir,
+    entry,
+    environmentWitness,
+    goBinary,
+    goModReader,
+    identities,
+    originKey,
+    overlayDirs,
+    settled,
+    source,
+  };
+}
+
+/** One fresh toolchain reading and its guarded cache admission or build. */
+function buildSourcePluginAttempt(
+  opts: Parameters<typeof buildSourcePlugin>[0],
+  env: NodeJS.ProcessEnv,
+  sourceDigests: Map<string, string>,
+  environmentDigests: Map<string, string>,
+  retainRecoveryWitness?: (
+    witness: PluginBuildEnvironmentWitness.Record,
+  ) => void,
+): {
+  binary: string;
+  workspaceEnvironment: Parameters<
+    NonNullable<typeof opts.onWorkspaceEnvironment>
+  >[0];
+} {
+  const keyed = keySourceBuild(
+    opts,
+    env,
+    sourceDigests,
+    environmentDigests,
+    retainRecoveryWitness,
+  );
+  const {
+    compiler,
+    contributors,
+    dir,
+    entry,
+    environmentWitness,
+    goBinary,
+    goModReader,
+    identities,
+    originKey,
+    overlayDirs,
+    source,
+  } = keyed;
+  let settled = keyed.settled;
   const paths = resolveSourceBuildCachePaths(opts.baseDir, opts.cacheDir, env);
   SourcePluginAdmission.requireCachesOutsideSources(
     [paths.root, paths.goBuildRoot],
@@ -1534,6 +1660,40 @@ function runGoBuild(
   if (result.status !== 0) {
     throw new Error(
       `ttsc: building plugin "${pluginName}" via "go build" failed:\n${result.stderr || result.stdout}`,
+    );
+  }
+}
+
+function runGoModDownload(
+  cwd: string,
+  pluginName: string,
+  goBinary: string,
+  env: NodeJS.ProcessEnv,
+  projectRoot?: string,
+): void {
+  OwnedSynchronousProcess.checkpoint();
+  const result = spawnGoTool(goBinary, ["mod", "download"], {
+    cwd,
+    encoding: "utf8",
+    env: GoSourceInputs.goBuildEnv(goBinary, undefined, env),
+    projectRoot,
+    windowsHide: true,
+  });
+  OwnedSynchronousProcess.checkpoint();
+  if (result.error) {
+    throw new Error(
+      SourcePluginWorkspace.goSpawnFailureMessage(
+        `downloading the modules of plugin "${pluginName}"`,
+        pluginName,
+        goBinary,
+        cwd,
+        result.error,
+      ),
+    );
+  }
+  if (result.status !== 0) {
+    throw new Error(
+      `ttsc: downloading the modules of plugin "${pluginName}" via "go mod download" failed:\n${result.stderr || result.stdout}`,
     );
   }
 }

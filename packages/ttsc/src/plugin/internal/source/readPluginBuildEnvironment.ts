@@ -51,8 +51,8 @@ export function readPluginBuildEnvironment(
   projectRoot?: string,
 ): string {
   const identity = [
-    // Older answers could witness a relative GOENV from the caller's cwd.
-    8,
+    // 9: pure-Go builds (CGO_ENABLED=0) omit C toolchain commands and external cgo variables.
+    9,
     goBinary ?? null,
     directory,
     path.isAbsolute(directory) ? null : process.cwd(),

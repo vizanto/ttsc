@@ -58,6 +58,13 @@ export function javascriptRuntimeCapabilities(
   onProof?: (proved: boolean) => void,
   additionalProjectRoots?: readonly string[],
 ): IJavaScriptRuntimeCapabilities {
+  if (path.isAbsolute(runtime) && sameRuntimeExecutable(runtime, process.execPath)) {
+    return {
+      bun: typeof (globalThis as { Bun?: unknown }).Bun === "object",
+      executable: process.execPath,
+      registerHooks: typeof require("node:module").registerHooks === "function",
+    };
+  }
   // Inside a ttsx run this is the user's NODE_OPTIONS, not ttsx's preloads,
   // which would refuse the cache and run in the probe (#1740).
   const effectiveEnv = TtsxNodeOptions.forHelpers(

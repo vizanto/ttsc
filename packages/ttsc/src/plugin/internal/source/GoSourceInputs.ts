@@ -84,6 +84,11 @@ export namespace GoSourceInputs {
   ): NodeJS.ProcessEnv {
     const env = { ...effectiveEnv };
     env.GOWORK = "auto";
+    if (env.GOFLAGS) {
+      env.GOFLAGS = env.GOFLAGS.split(/\s+/)
+        .filter((flag) => flag !== "" && !/^--?mod=/.test(flag))
+        .join(" ");
+    }
     // Only the actual `go build` needs ttsc's GOCACHE; read-only metadata spawns
     // (`go mod edit`, `go env`) call goBuildEnv with no cache root
     // and inherit ambient GOCACHE rather than receiving the managed build

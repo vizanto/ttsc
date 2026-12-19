@@ -18,6 +18,8 @@ export interface TtscBuildResult {
   graph?: ITtscCompilerTransformation.IReferenceGraph;
   /** Structured compiler/plugin diagnostics, supplied or parsed from output. */
   diagnostics: ITtscCompilerDiagnostic[];
+  /** Diagnostics withdrawn by linked DiagnosticPlugins in this host run. */
+  withdrawnDiagnostics?: ITtscCompilerDiagnostic[];
 
   /** This transform invocation acknowledged its complete Program report. */
   typeScriptDiagnosticsReported?: true;

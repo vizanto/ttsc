@@ -53,7 +53,7 @@ type PartialBuildResult = Omit<TtscBuildResult, "diagnostics"> & {
  * caller did not supply pre-parsed diagnostics. ANSI escape codes are stripped
  * and `TSFILE:` / `Found N errors` summary lines are skipped.
  */
-function parseCompilerDiagnostics(
+export function parseCompilerDiagnostics(
   result: Pick<TtscBuildResult, "stderr" | "stdout">,
   cwd: string | undefined,
 ): ITtscCompilerDiagnostic[] {

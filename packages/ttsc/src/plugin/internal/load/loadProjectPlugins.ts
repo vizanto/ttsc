@@ -142,6 +142,7 @@ export function loadProjectPlugins(options: {
 
   /** Explicit project config, resolved from cwd. */
   file?: string;
+  goModulesOnly?: true;
 
   /**
    * Record store the caller already opened for this invocation, so its later
@@ -1086,12 +1087,19 @@ export namespace loadProjectPlugins {
         kind: "linked" as const,
       })),
     ];
+    const sourceStep = (
+      request: Parameters<typeof buildSourcePlugin>[0],
+    ): string | undefined => {
+      if (options.goModulesOnly !== true) return buildSourcePlugin(request);
+      buildSourcePlugin.downloadModules(request);
+      return undefined;
+    };
     const link = (contributors: readonly ITtscPluginContributor[]) => {
       const utilityModule = resolvePluginGoModule(
         utility!.source,
         utility!.label,
       );
-      return buildSourcePlugin({
+      return sourceStep({
         baseDir: context.projectRoot,
         cacheDir: options.cacheDir,
         contributors,
@@ -1159,9 +1167,7 @@ export namespace loadProjectPlugins {
           record === sharedTransformHost
             ? sharedLinkedContributors
             : linkedContributors;
-        builtTransformHosts.set(
-          record,
-          buildSourcePlugin({
+        const builtTransform = sourceStep({
             baseDir: context.projectRoot,
             cacheDir: options.cacheDir,
             contributors: mergeContributors(
@@ -1189,8 +1195,9 @@ export namespace loadProjectPlugins {
             sourceDigests,
             ttscVersion,
             tsgoVersion,
-          }),
-        );
+          });
+        if (builtTransform !== undefined)
+          builtTransformHosts.set(record, builtTransform);
       }
       const fallbackDriverHost =
         transformHosts.length === 0 && linkedContributors.length !== 0
@@ -1201,7 +1208,7 @@ export namespace loadProjectPlugins {
           ? fallbackDriverHost
           : builtTransformHosts.get(transformHosts[0]!);
       let standalone: (() => string) | undefined;
-      const selected = records.map((record) => {
+      const selected = records.flatMap((record) => {
         const describeRecord = describe(
           record,
           record.kind === "linked" && fallbackDriverHost !== undefined,
@@ -1212,7 +1219,7 @@ export namespace loadProjectPlugins {
               ? selectedTransformHost
               : record.stage === "transform"
                 ? builtTransformHosts.get(record)
-                : buildSourcePlugin({
+                : sourceStep({
                     baseDir: context.projectRoot,
                     cacheDir: options.cacheDir,
                     contributors: record.contributors,
@@ -1234,14 +1241,18 @@ export namespace loadProjectPlugins {
                     ttscVersion,
                     tsgoVersion,
                   });
+          if (options.goModulesOnly === true) return "";
           if (binary === undefined) {
             throw new Error(
               `ttsc: plugin "${record.label}" is a linked Go package, but no compiler host is available`,
             );
           }
-
           return binary;
         };
+        if (options.goModulesOnly === true) {
+          executable();
+          return [];
+        }
         if (
           record === sharedCheck &&
           adapter !== undefined &&
@@ -1259,6 +1270,7 @@ export namespace loadProjectPlugins {
           binary: executable(),
         };
       });
+      if (options.goModulesOnly === true) return [];
       const ordered = orderNativePlugins(selected);
       if (
         standalone !== undefined &&
@@ -1333,7 +1345,7 @@ export namespace loadProjectPlugins {
                     name: linkedName(index),
                     source,
                   })),
-                ),
+                ) ?? "",
             },
           }
         : {}),

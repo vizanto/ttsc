@@ -332,7 +332,7 @@ export namespace PluginBuildEnvironmentReadings {
           `pluginBuildEnvironmentWorker${path.extname(__filename)}`,
         ),
       ),
-      { env: SHARE_ENV },
+      {},
     );
     worker = created;
     const retire = () => {

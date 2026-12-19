@@ -93,7 +93,7 @@ export function hashPluginBuildEnvironment(
       ]),
     );
   }
-  const local = hashGoBuildEnvironment(
+  const { local, cgoEnabled } = hashGoBuildEnvironment(
     hash,
     goBinary,
     directory,
@@ -103,7 +103,9 @@ export function hashPluginBuildEnvironment(
     identities,
     projectRoot,
   );
-  hashExternalGoBuildEnvironment(hash, env);
+  if (cgoEnabled) {
+    hashExternalGoBuildEnvironment(hash, env);
+  }
   return local;
 }
 
@@ -153,6 +155,35 @@ const GO_BUILD_ENV_KEYS: readonly string[] = [
   "GOVERSION",
   "GOROOT",
 ];
+
+const GO_BUILD_CGO_ENV_KEYS = [
+  "GCCGO",
+  "GCCGOTOOLDIR",
+  "AR",
+  "CC",
+  "CXX",
+  "FC",
+  "PKG_CONFIG",
+  "CGO_CFLAGS",
+  "CGO_CFLAGS_ALLOW",
+  "CGO_CFLAGS_DISALLOW",
+  "CGO_CPPFLAGS",
+  "CGO_CPPFLAGS_ALLOW",
+  "CGO_CPPFLAGS_DISALLOW",
+  "CGO_CXXFLAGS",
+  "CGO_CXXFLAGS_ALLOW",
+  "CGO_CXXFLAGS_DISALLOW",
+  "CGO_FFLAGS",
+  "CGO_FFLAGS_ALLOW",
+  "CGO_FFLAGS_DISALLOW",
+  "CGO_LDFLAGS",
+  "CGO_LDFLAGS_ALLOW",
+  "CGO_LDFLAGS_DISALLOW",
+] as const;
+const GO_BUILD_CGO_ENV_KEY_SET = new Set<string>(GO_BUILD_CGO_ENV_KEYS);
+const GO_BUILD_BASE_ENV_KEYS = GO_BUILD_ENV_KEYS.filter(
+  (key) => !GO_BUILD_CGO_ENV_KEY_SET.has(key),
+);
 
 const GO_BUILD_COMMAND_ENV_KEYS = new Set([
   "AR",
@@ -344,8 +375,8 @@ function hashGoBuildEnvironment(
   witness: PluginBuildEnvironmentWitness.Record | undefined,
   identities: PluginContentIdentities.Store | undefined,
   projectRoot: string | undefined,
-): boolean {
-  const { values, local } = resolveGoBuildEnvironment(
+): { local: boolean; cgoEnabled: boolean } {
+  const { values, local, cgoEnabled } = resolveGoBuildEnvironment(
     goBinary,
     cwd,
     env,
@@ -360,7 +391,7 @@ function hashGoBuildEnvironment(
       hash.update(JSON.stringify([key, value]));
     }
   }
-  return local;
+  return { local, cgoEnabled };
 }
 
 function resolveGoBuildEnvironment(
@@ -371,9 +402,10 @@ function resolveGoBuildEnvironment(
   witness: PluginBuildEnvironmentWitness.Record | undefined,
   identities: PluginContentIdentities.Store | undefined,
   projectRoot: string | undefined,
-): { values: Map<string, string>; local: boolean } {
+): { values: Map<string, string>; local: boolean; cgoEnabled: boolean } {
   const values = new Map<string, string>();
   let local = false;
+  let cgoEnabled = env.CGO_ENABLED !== "0";
   if (goBinary !== undefined) {
     const compiler = SidecarEnvironment.read(env, "GOROOT")
       ? undefined
@@ -386,7 +418,7 @@ function resolveGoBuildEnvironment(
       goBinary,
       cwd,
       env,
-      GO_BUILD_ENV_KEYS,
+      GO_BUILD_BASE_ENV_KEYS,
       witness,
       identities,
       projectRoot,
@@ -399,8 +431,20 @@ function resolveGoBuildEnvironment(
       PluginBuildEnvironmentWitness.requireToolchainProbe(witness);
     if (reading !== undefined) {
       local = reading.local;
+      cgoEnabled = reading.values.CGO_ENABLED !== "0";
+      const cgoReading = cgoEnabled
+        ? GoEnvironmentReading.read(
+            goBinary,
+            cwd,
+            env,
+            GO_BUILD_CGO_ENV_KEYS,
+            witness,
+            identities,
+            projectRoot,
+          )
+        : undefined;
       try {
-        for (const key of GO_BUILD_ENV_KEYS) {
+        for (const key of GO_BUILD_BASE_ENV_KEYS) {
           const raw = reading.values[key];
           if (typeof raw === "string" && raw !== "") {
             values.set(
@@ -417,13 +461,33 @@ function resolveGoBuildEnvironment(
             );
           }
         }
+        if (cgoReading !== undefined) {
+          for (const key of GO_BUILD_CGO_ENV_KEYS) {
+            const raw = cgoReading.values[key];
+            if (typeof raw === "string" && raw !== "") {
+              values.set(
+                key,
+                normalizeGoBuildEnvValue(
+                  key,
+                  raw,
+                  env,
+                  filesystem,
+                  witness,
+                  identities,
+                  cgoReading.local ? packageManifest : undefined,
+                ),
+              );
+            }
+          }
+        }
       } catch {
         // Fall back to the effective env below; a cache key is still better
         // than failing before `go build` can produce the actionable error.
       }
     }
   }
-  for (const key of GO_BUILD_ENV_KEYS) {
+  const fallbackKeys = cgoEnabled ? GO_BUILD_ENV_KEYS : GO_BUILD_BASE_ENV_KEYS;
+  for (const key of fallbackKeys) {
     if (values.has(key)) continue;
     const value = env[key];
     if (value !== undefined && value !== "") {
@@ -440,7 +504,7 @@ function resolveGoBuildEnvironment(
       );
     }
   }
-  return { values, local };
+  return { values, local, cgoEnabled };
 }
 
 function normalizeGoBuildEnvValue(

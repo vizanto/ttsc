@@ -52,6 +52,8 @@ export interface CapturedProcessOutput {
   ): string | Buffer;
 
   /** Open descriptor of the standard-error file, to hand to the child. */
+  /** What the child wrote at withdrawnPath, or "" when it wrote nothing. */
+  readWithdrawn(): string;
   stderrFd: number;
 
   /**
@@ -66,4 +68,5 @@ export interface CapturedProcessOutput {
 
   /** Path of the standard-output file inside the per-call private directory. */
   stdoutPath: string;
+  withdrawnPath: string;
 }

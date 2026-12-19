@@ -92,6 +92,10 @@ export namespace PluginContentIdentities {
 
     /** Ttsc package version entering every record identity. */
     readonly version: string;
+    readonly nixStore?: {
+      readonly root: string;
+      readonly uid: bigint;
+    };
   }
 
   /**
@@ -217,6 +221,7 @@ export namespace PluginContentIdentities {
         references,
         listings,
         version: ttscPackageVersion(),
+        nixStore: resolveNixStore(props.env),
       };
       temporaryMinters.set(store, ensureTemporary);
       return store;
@@ -319,7 +324,9 @@ export namespace PluginContentIdentities {
       return read();
     const file = recordFile(store, kind, subject);
     const known = readRecord(file);
-    const before = observe(store.references, known?.listing);
+    const before =
+      nixStoreObservation(store, kind, subject) ??
+      observe(store.references, known?.listing);
     if (before?.separable === true) {
       if (
         known !== undefined &&
@@ -359,10 +366,11 @@ export namespace PluginContentIdentities {
     // publication. Confirm its population with a fresh walk.
     const after =
       before?.separable === true
-        ? observe(
+        ? (nixStoreObservation(store, kind, subject) ??
+          observe(
             store.references,
             before.listing === known?.listing ? undefined : before.listing,
-          )
+          ))
         : undefined;
     const recorded =
       before?.separable === true &&
@@ -794,6 +802,59 @@ export namespace PluginContentIdentities {
 
   /** Directory below the system temporary directory that holds its probes. */
   const TEMPORARY_REFERENCE_DIRNAME = "ttsc-clock-references";
+  const NIX_STORE_CONFINED_KINDS = new Set(["plugin-source", "executable"]);
+  const NIX_STORE_PATH_NAME = /^[0-9a-df-np-sv-z]{32}-.+$/;
+  function resolveNixStore(
+    env: NodeJS.ProcessEnv,
+  ): { readonly root: string; readonly uid: bigint } | undefined {
+    if (typeof process.getuid !== "function") return undefined;
+    try {
+      const configured = SidecarEnvironment.read(env, "NIX_STORE_DIR");
+      const root = fs.realpathSync.native(configured || "/nix/store");
+      const stats = fs.lstatSync(root, { bigint: true });
+      return stats.isDirectory() ? { root, uid: stats.uid } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  function nixStoreObservation(
+    store: Store,
+    kind: string,
+    subject: string,
+  ): (Observation & { readonly listing?: IPluginSourceListing }) | undefined {
+    const nixStore = store.nixStore;
+    if (nixStore === undefined || !NIX_STORE_CONFINED_KINDS.has(kind))
+      return undefined;
+    try {
+      const realSubject = fs.realpathSync.native(subject);
+      const relative = path.relative(nixStore.root, realSubject);
+      if (
+        relative === "" ||
+        relative === ".." ||
+        relative.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relative)
+      )
+        return undefined;
+      const sepIndex = relative.indexOf(path.sep);
+      const entryName =
+        sepIndex === -1 ? relative : relative.slice(0, sepIndex);
+      if (!NIX_STORE_PATH_NAME.test(entryName)) return undefined;
+      const storePath = path.join(nixStore.root, entryName);
+      const stats = fs.lstatSync(storePath, { bigint: true });
+      if (
+        !stats.isDirectory() ||
+        (stats.mode & 146n) !== 0n ||
+        stats.uid !== nixStore.uid
+      )
+        return undefined;
+      return {
+        separable: true,
+        signature: `nix-store:${stats.dev}:${stats.ino}:${stats.ctimeNs}:${JSON.stringify([storePath, realSubject])}`,
+      };
+    } catch {
+      return undefined;
+    }
+  }
 
   /** Per-store lazy temporary-volume minters, released when the store drops. */
   const temporaryMinters = new WeakMap<Store, () => void>();

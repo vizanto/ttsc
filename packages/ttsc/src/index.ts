@@ -11,6 +11,7 @@
 export * from "./plugin/ITtscCapabilityPlugin";
 export * from "./plugin/CapabilityPluginResolver";
 export * from "./plugin/resolveCapabilityPlugins";
+export * from "./plugin/resolveLinkedTransformPlugins";
 export * from "./TtscCompiler";
 export { resolveCompilerEnvironment } from "./compiler/resolveCompilerEnvironment";
 export * from "./TtscServiceRequestOptions";

@@ -75,9 +75,13 @@ function inspectV3PluginBuildLock(
     lockDir,
     PluginBuildLockProtocol.PLUGIN_BUILD_LOCK_CURRENT_DIR,
   );
+  const observed = pluginBuildLockDirectoryIdentity(generationDir);
   const generation = readPluginBuildLockGeneration(generationDir);
   if (generation === null) {
-    if (pluginBuildLockPathMissing(generationDir)) {
+    if (
+      observed === null ||
+      observed !== pluginBuildLockDirectoryIdentity(generationDir)
+    ) {
       return { state: "released" };
     }
     throw new Error(
@@ -350,5 +354,17 @@ function pluginBuildLockPathMissing(lockDir: string): boolean {
     return false;
   } catch (error) {
     return PluginBuildLockProtocol.isMissingPathError(error);
+  }
+}
+
+function pluginBuildLockDirectoryIdentity(directory: string): string | null {
+  try {
+    const stat = fs.statSync(directory, { bigint: true });
+    return `${stat.dev}:${stat.ino}`;
+  } catch (error) {
+    if (PluginBuildLockProtocol.isMissingPathError(error)) {
+      return null;
+    }
+    throw error;
   }
 }

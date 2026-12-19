@@ -59,6 +59,15 @@ export function appendBuildOutput(
   return normalizeBuildOutput({
     graph: mergeCheckGraphs(left.graph, right.graph),
     diagnostics: [...left.diagnostics, ...right.diagnostics],
+    ...(left.withdrawnDiagnostics === undefined &&
+    right.withdrawnDiagnostics === undefined
+      ? {}
+      : {
+          withdrawnDiagnostics: [
+            ...(left.withdrawnDiagnostics ?? []),
+            ...(right.withdrawnDiagnostics ?? []),
+          ],
+        }),
     emittedFiles:
       right.emittedFiles !== undefined ? right.emittedFiles : left.emittedFiles,
     emittedSources: right.emittedSources,

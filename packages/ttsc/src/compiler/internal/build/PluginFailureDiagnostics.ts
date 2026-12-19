@@ -44,6 +44,15 @@ export namespace PluginFailureDiagnostics {
   }
 
   /**
+   * Whether a failed transform host already reported the diagnostics of its Program.
+   */
+  export function transformHostReported(host: TtscBuildResult): boolean {
+    return host.diagnostics.some(
+      (diagnostic) => diagnostic.category === "error",
+    );
+  }
+
+  /**
    * Remove this transform invocation's completion token from captured output. A
    * host frames the token and JSON receipt with a leading and trailing newline
    * after reporting its loaded Program's diagnostics, including an empty batch.

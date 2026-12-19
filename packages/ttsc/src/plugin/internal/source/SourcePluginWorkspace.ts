@@ -200,6 +200,7 @@ export namespace SourcePluginWorkspace {
     compilerSource?: string,
     projectRoot?: string,
     additionalProjectRoots?: readonly string[],
+    root?: string,
   ): void {
     const goModReader =
       reader ??
@@ -211,8 +212,9 @@ export namespace SourcePluginWorkspace {
         undefined,
         projectRoot,
       );
-    validateSourceReplacements(scratchDir, useDirs, goModReader, pluginName);
-    const sourceInfo = goModReader.read(scratchDir);
+    const moduleDir = root ?? scratchDir;
+    validateSourceReplacements(moduleDir, useDirs, goModReader, pluginName);
+    const sourceInfo = goModReader.read(moduleDir);
     // A project's own compiler source (`TTSC_TSGO_SOURCE`) is the module the
     // bridges, shims and the ttsc module require at ttsc's pinned version. It
     // becomes a workspace replacement as well, which overrides that version in
@@ -247,7 +249,7 @@ export namespace SourcePluginWorkspace {
           !SourcePluginAdmission.isManagedModule(modulePath))
       );
     });
-    const useLines = ["\t."];
+    const useLines = [`\t${root === undefined ? "." : formatGoWorkPath(root)}`];
     for (const dir of effectiveUseDirs) {
       OwnedSynchronousProcess.checkpoint();
       useLines.push(`\t${formatGoWorkPath(dir)}`);

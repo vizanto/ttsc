@@ -51,7 +51,7 @@ export function captureProcessOutput(
   additionalProjectRoots: readonly string[] = [],
 ): CapturedProcessOutput {
   if (ownedDirectory !== undefined) {
-    fs.mkdirSync(ownedDirectory);
+    fs.mkdirSync(ownedDirectory, { recursive: true });
     return openCapture(ownedDirectory);
   }
   const recordRoot =
@@ -89,6 +89,7 @@ export function captureProcessOutput(
 function openCapture(directory: string): CapturedProcessOutput {
   const stdoutPath = path.join(directory, "stdout");
   const stderrPath = path.join(directory, "stderr");
+  const withdrawnPath = path.join(directory, "withdrawn");
   let stdoutFd: number;
   try {
     stdoutFd = fs.openSync(stdoutPath, "w+");
@@ -121,10 +122,19 @@ function openCapture(directory: string): CapturedProcessOutput {
       const raw = fs.readFileSync(location);
       return encoding === "buffer" ? raw : raw.toString(encoding ?? "utf8");
     },
+    readWithdrawn(): string {
+      try {
+        return fs.readFileSync(withdrawnPath, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+        throw error;
+      }
+    },
     stderrFd,
     stderrPath,
     stdoutFd,
     stdoutPath,
+    withdrawnPath,
   };
 }
 

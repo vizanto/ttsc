@@ -108,19 +108,31 @@ export class TtscCompiler {
    * @evidence contracts/performance.md#bound-retention-and-release-resources A fresh operation context transfers to loading/building and its result paths transfer to the caller; cache artifacts remain with the cache owner until clean, with no new persistent preparation registry.
    */
   public prepare(): string[] {
+    return this.loadSourcePlugins(false).map((plugin) => plugin.binary);
+  }
+
+  /**
+   * Download the Go modules every configured source plugin's build needs,
+   * without building any plugin.
+   */
+  public downloadPluginModules(): void {
+    this.loadSourcePlugins(true);
+  }
+
+  private loadSourcePlugins(goModulesOnly: boolean) {
     const execution = this.resolveProjectExecution();
     const context = this.compilerContext();
-    const loaded = loadProjectPlugins({
+    return loadProjectPlugins({
       binary: resolveBinary({ env: this.resolveEffectiveEnv() }) ?? "",
       cacheDir: this.resolvePluginCacheDir(),
       cwd: execution.cwd,
       entries: context.plugins,
       env: this.resolveEffectiveEnv(),
+      ...(goModulesOnly ? { goModulesOnly: true as const } : {}),
       pluginConfigDir: this.context.pluginConfigDir,
       projectRoot: execution.projectRoot,
       tsconfig: execution.tsconfig,
-    });
-    return loaded.nativePlugins.map((plugin) => plugin.binary);
+    }).nativePlugins;
   }
 
   /**

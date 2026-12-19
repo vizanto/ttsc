@@ -87,7 +87,8 @@ function walk(
       // recreate a link without the symlink privilege on Windows.
       if (
         GoSourceInputs.shouldPruneDirectory(name) ||
-        GoSourceInputs.shouldOmitSourceFile(name)
+        GoSourceInputs.shouldOmitSourceFile(name) ||
+        goToolIgnores(root, full)
       )
         continue;
       throw new Error(
@@ -106,4 +107,11 @@ function walk(
     if (GoSourceInputs.shouldOmitSourceFile(name)) continue;
     out.push(full);
   }
+}
+
+function goToolIgnores(root: string, full: string): boolean {
+  return path
+    .relative(root, full)
+    .split(path.sep)
+    .some((name) => name.startsWith(".") || name.startsWith("_") || name === "testdata");
 }
