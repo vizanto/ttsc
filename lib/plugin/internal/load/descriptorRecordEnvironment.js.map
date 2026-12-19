@@ -1,0 +1,1 @@
+{"version":3,"file":"descriptorRecordEnvironment.js","sources":["../../../../src/plugin/internal/load/descriptorRecordEnvironment.ts"],"names":[],"mappings":";;;AAAA,iGAA8F;AAE9F;;;;;;;;;;;;;GAaG;AACH,qCACE,GAAsB,EACtB,UAA8B;IAE9B,MAAM,KAAK,GAAG,EAAE,GAAG,GAAG,EAAE,CAAC;IACzB,uCAAkB,CAAC,KAAK,CAAC,KAAK,EAAE,yBAAyB,EAAE,UAAU,CAAC,CAAC;IACvE,OAAO,KAAK,CAAC;AACf,CAAC"}

@@ -1,0 +1,1 @@
+{"version":3,"file":"createNativeProjectContextArgs.js","sources":["../../../../src/compiler/internal/project/createNativeProjectContextArgs.ts"],"names":[],"mappings":";;;AACA,qFAAkF;AAElF;;;;;;;;;;;;GAYG;AACH,wCACE,OAAiC,EACjC,kBAA2B;IAE3B,OAAO;QACL,yBAAyB;YACvB,IAAA,+DAA8B,EAAC,OAAO,EAAE,kBAAkB,CAAC;KAC9D,CAAC;AACJ,CAAC"}

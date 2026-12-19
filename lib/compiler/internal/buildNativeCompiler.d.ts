@@ -1,0 +1,43 @@
+import { CompilerTarget } from "../../plugin/internal/source/CompilerTarget";
+/**
+ * Build (or retrieve from cache) the native ttsc compiler host binary used by
+ * the in-memory API compilation paths (`compileProjectInMemory`,
+ * `transformProjectInMemory`).
+ *
+ * The host is the `cmd/ttsc` Go entrypoint compiled with `buildSourcePlugin`
+ * against the compiler target of the project's TypeScript line. By default the
+ * 7.0 host builds from the ttsc module alone, whose own go.mod replaces the 7.0
+ * shims; the 7.1 host overlays its bridges and facades and carries the 7.1
+ * build tag. A declared `TTSC_TSGO_SOURCE` adds the project's compiler module
+ * to either target. The cache key incorporates the ttsc package version and the
+ * full `go.mod` contents as supplemental cache tokens. Actual source and
+ * selected toolchain identity are established by the owning builder; metadata
+ * labels alone do not certify every toolchain upgrade.
+ *
+ * @returns Absolute path to the compiled host executable.
+ * @evidence contracts/common.md#principled-implementation The source-plugin artifact owner builds cmd/ttsc against the selected line and its configured compiler source. It keys the target tag and overlay content, with the package version and module text as supplemental inputs.
+ * @evidence contracts/common.md#clear-and-simple-design This adapter supplies the host source, cache anchor and version tokens while buildSourcePlugin owns compilation, locking and artifact admission.
+ * @evidence contracts/common.md#prohibited-implementation-shortcuts Version read fallbacks label unavailable metadata; they do not replace the owning builder's actual source/environment proof or synthesize a binary path.
+ * @evidence contracts/common.md#meaningful-documentation Native prose identifies the compiler consumers and version-token inputs; separated option members distinguish project cache base, optional override and package source root.
+ * @evidence contracts/performance.md#efficient-algorithms The adapter reads and parses package JSON and reads full module text on each call, with costs proportional to those bytes plus native path/I/O costs. Delegated source/environment fingerprinting, cache admission and any Go compilation remain part of this call; this adapter does not measure or bound their duration.
+ * @evidence contracts/performance.md#reuse-equivalent-work The owning builder controls compiled-host reuse using source/environment identity and artifact admission. This adapter contributes package-version and full module-text tokens to that identity; fallback tokens do not independently prove equivalence and metadata reads are repeated per call.
+ *
+ * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The artifact builder owns lock, process and persistent cache lifetimes; this adapter returns the resulting path without acquiring an independent handle or history.
+ *
+ * @evidence contracts/portability.md#os-neutral-implementation Node path joining selects the package source directory and the owning builder selects native executable/toolchain behavior; no shell command or fixed platform executable name is constructed here.
+ */
+export declare function buildNativeCompiler(options: {
+    /** Project anchor used by the owning source-plugin cache resolver. */
+    cacheBaseDir: string;
+    /** Optional explicit cache directory, interpreted by the artifact builder. */
+    cacheDir?: string;
+    /** Complete environment used to select and key the native host build. */
+    env?: NodeJS.ProcessEnv;
+    /** Installed ttsc package containing cmd/ttsc and its module metadata. */
+    packageRoot: string;
+    /**
+     * The compiler line of the project at cacheBaseDir when the caller already
+     * resolved it (`CompilerTarget.resolve`); resolved here otherwise.
+     */
+    line?: CompilerTarget.Line;
+}): string;

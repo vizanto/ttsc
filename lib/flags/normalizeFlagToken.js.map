@@ -1,0 +1,1 @@
+{"version":3,"file":"normalizeFlagToken.js","sources":["../../src/flags/normalizeFlagToken.ts"],"names":[],"mappings":";;;AAAA,+EAA4E;AAE5E;;;;;;;;;;;;;;;;;;;;;;;;;;GA0BG;AACH,4BAAmC,KAAa;IAC9C,OAAO,KAAK;SACT,OAAO,CAAC,MAAM,EAAE,EAAE,CAAC;SACnB,OAAO,CACN,gBAAgB,EAChB,CAAC,SAAS,EAAE,EAAE,CAAC,yDAA2B,CAAC,GAAG,CAAC,SAAS,CAAC,IAAI,SAAS,CACvE;SACA,WAAW,EAAE,CAAC;AACnB,CAAC"}

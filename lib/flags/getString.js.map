@@ -1,0 +1,1 @@
+{"version":3,"file":"getString.js","sources":["../../src/flags/getString.ts"],"names":[],"mappings":";;;AAEA;;;;;;;;;;;;;GAaG;AACH,mBACE,MAAmB,EACnB,IAAY;IAEZ,MAAM,KAAK,GAAG,MAAM,CAAC,MAAM,CAAC,GAAG,CAAC,IAAI,CAAC,CAAC;IACtC,IAAI,OAAO,KAAK,KAAK,QAAQ;QAAE,OAAO,KAAK,CAAC;IAC5C,OAAO,SAAS,CAAC;AACnB,CAAC"}

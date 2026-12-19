@@ -1,0 +1,1 @@
+{"version":3,"file":"isOutsideRelativePath.js","sources":["../../../src/compiler/internal/isOutsideRelativePath.ts"],"names":[],"mappings":";;;;;;AAAA,0DAA6B;AAE7B;;;;;;;;;;;;;;;;GAgBG;AACH,+BAAsC,QAAgB;IACpD,OAAO,CACL,QAAQ,KAAK,IAAI;QACjB,QAAQ,CAAC,UAAU,CAAC,KAAK,mBAAI,CAAC,GAAG,EAAE,CAAC;QACpC,mBAAI,CAAC,UAAU,CAAC,QAAQ,CAAC,CAC1B,CAAC;AACJ,CAAC"}

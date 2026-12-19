@@ -1,0 +1,719 @@
+import { PluginContentIdentities } from "../../../plugin/internal/source/PluginContentIdentities";
+import type { ITtscLoadedNativePlugin } from "../../../structures/internal/ITtscLoadedNativePlugin";
+import type { ITtscParsedProjectConfig } from "../../../structures/internal/ITtscParsedProjectConfig";
+import type { ITtscProjectInputSnapshot } from "../../../structures/internal/ITtscProjectInputSnapshot";
+import type { TtscBuildOptions } from "../../../structures/internal/TtscBuildOptions";
+import type { TtscBuildResult } from "../../../structures/internal/TtscBuildResult";
+import type { TtscCommonOptions } from "../../../structures/internal/TtscCommonOptions";
+import type { TtscPluginSourceInputsHandler } from "../../../structures/internal/TtscSingleFileEmitOptions";
+import { resolveTsgo } from "../resolveTsgo";
+import { publishLinkedTransformPlugins } from "../sharedHost/publishLinkedTransformPlugins";
+import { BuildTiming } from "./BuildTiming";
+import type { RunBuildOptions } from "./RunBuildOptions";
+import { WatchInputPublication } from "./WatchInputPublication";
+/**
+ * The shared runBuild execution engine: resolve the project and plugins, then
+ * run TypeScript-Go directly or through native plugin hosts.
+ *
+ * {@link runBuild} runs it once per command; {@link ResidentCheckWatchSession}
+ * runs the same phases per watch cycle while keeping a check host resident. The
+ * shared phases centralize plugin/flag and failed-plugin diagnostic policy.
+ * Watch residency and its cycle-specific preparation remain with the watch
+ * owner; sharing these operations is not a guarantee of identical invocation
+ * inputs or outputs across watch and one-shot runs.
+ *
+ * @evidence contracts/common.md#principled-implementation Resolution, preparation and ordered execution share selected project/plugin semantics, with independent failed-plugin diagnostic recovery preserving the original failure.
+ * @evidence contracts/common.md#clear-and-simple-design The grouping owns build phase policy while native argv, flag classification, diagnostic normalization and watch lifetime remain separate responsibilities.
+ * @evidence contracts/common.md#prohibited-implementation-shortcuts Capability-gated host behavior and format-only/terminal lanes follow real supported differences; failure recovery supplements diagnostics without hiding a disproven setup or enabling emission.
+ * @evidence contracts/common.md#meaningful-documentation Namespace prose explains common one-shot/watch phases; public comments document policy precedence, environment ownership and returned versus thrown failures.
+ *
+ * @evidenceExclude contracts/portability.md#os-neutral-implementation This namespace grouping has no independent native representation; selected operations acknowledge environment, filesystem and process boundaries individually.
+ * @evidenceExclude contracts/performance.md#efficient-algorithms Each selected phase/command function owns its processing strategy; grouping those operations introduces no algorithm.
+ * @evidenceExclude contracts/performance.md#reuse-equivalent-work The namespace owns no cached selection; resolved context reuse belongs to its operations and the watch session.
+ * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources No persistent resource is acquired by this namespace; synchronous commands and resident sessions have separate owners.
+ */
+export declare namespace BuildExecution {
+    interface SharedCheck {
+        manifest: string;
+        linked: string;
+        host: ITtscLoadedNativePlugin;
+        args: string[];
+        tsgoArgs: string | undefined;
+        options: RunBuildOptions & {
+            env: NodeJS.ProcessEnv;
+        };
+        workspaceProjects: boolean;
+        timingLabel: string;
+    }
+    /**
+     * Build the environment for a native plugin spawn. Injects `TTSC_TSGO_BINARY`
+     * and `TTSC_TTSX_BINARY` alongside the base env from `mergeEnv`, plus
+     * `TTSC_PLUGIN_CONFIG_DIR` when the caller declared a plugin config anchor
+     * (an embedder compiling through a generated wrapper tsconfig) so config-file
+     * discovery walks the real project instead of the wrapper's temp-dir
+     * ancestry. For transform-stage plugins, also passes
+     * `TTSC_LINKED_PLUGINS_JSON` containing any linked sources so they run inside
+     * the same process as the host plugin.
+     *
+     * Caller-provided values override inherited defaults, except the invocation's
+     * selected compiler remains authoritative. Absent per-invocation payloads
+     * remove stale inherited state rather than leaking an ancestor's project. The
+     * emitting-watch write policy is always cleared here and only the selected
+     * build command may arm it for its direct native child. The private
+     * diagnostic-completion token is also cleared here; transform dispatch issues
+     * a fresh value rather than inheriting another host's proof. The one-shot
+     * batch marker `TTSC_BATCH` is set to `"1"` only when `batch` is true and
+     * cleared otherwise so an inherited value never reaches a resident child.
+     *
+     * @evidence contracts/common.md#principled-implementation Environment layering preserves caller overrides while the resolved compiler wins last; per-run compiler/config/link payloads are published or cleared according to invocation ownership, the emitting-watch write policy is cleared until an authorized build child selects it, and TTSC_BATCH is set only for one-shot commands and cleared for resident spawns.
+     * @evidence contracts/common.md#clear-and-simple-design Shared environment helpers own merging and key access; runtime discovery precedes the pure composer that owns invocation payload publication.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Supported environment channels convey compiler/plugin context without patching strict sidecar parsers; clearing inherited payloads corrects ownership rather than compensating for a stale ancestor selection.
+     * @evidence contracts/common.md#meaningful-documentation Native paragraphs explain config anchoring, linked sources, precedence, batch marking and absent-payload effects without mixing prose into tags.
+     * @evidence contracts/portability.md#os-neutral-implementation Native environment helpers normalize Windows key aliases while retaining POSIX case distinctions; node:path builds the default launcher path and binary values remain native executable selections.
+     * @evidence contracts/performance.md#efficient-algorithms Environment layering copies inherited/caller fields, and Windows channel reads/writes repeatedly scan native-equivalent key names with key-text normalization costs, including one write-policy removal. Linked selection/projection/JSON adds plugin count and payload work. Ordered runtime-candidate probes are delegated before publication and remain native process costs of this call.
+     *
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Fresh environment composition depends on current invocation and mutable process environment, and coordinates no persistent producer.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources The fresh environment and intermediate linked payload have invocation-local ownership and transfer to the spawn caller. Runtime probe acquisition/timeout/cleanup belongs to the capability owner, not a native-release guarantee made here; this function stores no child handle or global payload.
+     */
+    export function nativePluginEnv(extra: NodeJS.ProcessEnv | undefined, execution: ReturnType<typeof resolveExecutionContext>, plugin?: ITtscLoadedNativePlugin, tsgoArgs?: string, batch?: boolean, linkedManifest?: Parameters<typeof publishLinkedTransformPlugins>[2]): NodeJS.ProcessEnv;
+    /**
+     * Publish this invocation's payloads into its already layered environment.
+     *
+     * The caller owns the fresh environment and the selected Node executable.
+     * Executable capability discovery remains at the native spawn boundary; this
+     * composer only writes protocol values and removes stale payloads. The
+     * invocation's opened content-identity store supplies native config-loader
+     * scratch placement, or clears an inherited store when none was opened. A
+     * completion token from another invocation is always cleared; only the
+     * command dispatcher may issue one for its direct transform host.
+     * `TTSC_BATCH` is written `"1"` when `batch` is true and cleared otherwise so
+     * a resident child never inherits an ancestor's one-shot marker.
+     *
+     * @evidence contracts/common.md#principled-implementation The selected compiler and Node executable own their channels; config, content-identity scratch root, forwarded arguments, batch marker and linked transforms are published or cleared according to this invocation and explicit caller ownership.
+     * @evidence contracts/common.md#clear-and-simple-design A synchronous payload composer consumes the existing merged environment, keeping native executable discovery in nativePluginEnv without copying environment layers again.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Supplied executable selections are preserved without guessing capabilities, launching a substitute producer or mutating the global environment.
+     * @evidence contracts/common.md#meaningful-documentation Native prose states the required fresh layered environment, caller ownership, batch marker policy and the separation of runtime discovery from protocol publication.
+     * @evidence contracts/portability.md#os-neutral-implementation SidecarEnvironment preserves native Windows name identity and POSIX spelling; executable values are supplied native paths rather than shell commands.
+     * @evidence contracts/performance.md#efficient-algorithms Protocol channel reads/writes include Windows environment-name scans and key-text costs. Transform-stage publication also filters P native plugins and projects/JSON-serializes linked config/name/stage values with ordinary JSON conversion/error semantics. No capability subprocess or extra environment-layer merge is performed by this composer.
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Invocation-owned writes apply to current mutable caller state rather than a reusable producer computation.
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The supplied environment remains caller-owned and is returned without retaining it or acquiring a child process.
+     */
+    export function composeNativePluginEnv(env: NodeJS.ProcessEnv, extra: NodeJS.ProcessEnv | undefined, execution: ReturnType<typeof resolveExecutionContext>, nodeBinary: string | undefined, plugin?: ITtscLoadedNativePlugin, tsgoArgs?: string, batch?: boolean, linkedManifest?: Parameters<typeof publishLinkedTransformPlugins>[2]): NodeJS.ProcessEnv;
+    /**
+     * Finish the setup phase of one build: record its timing, apply the project's
+     * own `noEmit`, and report the project's non-TypeScript inputs to a watching
+     * caller.
+     *
+     * Returns a finished `result` alongside effective options when plugin setup
+     * failed, so plugin compilation/emission is skipped. An independent no-emit
+     * compiler pass may still collect TypeScript diagnostics alongside it.
+     * Input-discovery, recovery and caller callback exceptions propagate rather
+     * than being converted to another completed setup result.
+     *
+     * @evidence contracts/common.md#principled-implementation Project noEmit is applied before dispatch; setup failure remains the result while independent diagnostic recovery may supplement it, and successful watch setup reports real dependency snapshots.
+     * @evidence contracts/common.md#clear-and-simple-design Preparation separates setup timing, effective options and dependency reporting from compile execution, returning an explicit finished-result alternative.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Setup failure prevents plugin execution instead of retrying a malformed setup; independent type checking preserves the original failure rather than replacing it.
+     * @evidence contracts/common.md#meaningful-documentation Native paragraphs distinguish skipped plugin emission from permitted independent diagnostics and explain watch-input reporting.
+     * @evidence contracts/portability.md#os-neutral-implementation Native input discovery delegates spawning and identity reconciliation to the established process/filesystem boundaries; selected execution paths are preserved.
+     * @evidence contracts/performance.md#efficient-algorithms Preparation records one optional timing line and applies options, potentially shallow-copying their fields. Applicable recovery/discovery adds argument/env projection, native child/runtime, snapshot or diagnostic text processing; supplied callback work is also part of this call and can throw. Fixed orchestration branches do not bound those inputs or duration.
+     * @evidence contracts/performance.md#reuse-equivalent-work The resolved execution and setup result are reused by the build phase instead of reloading plugins or the project.
+     *
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Preparation returns build-local state and uses synchronous discovery/check operations; retained watch state belongs to its caller.
+     */
+    export function prepareBuildExecution(options: RunBuildOptions, timing: BuildTiming.BuildTiming, execution: ReturnType<typeof resolveExecutionContext>, setupStartedAt: bigint): {
+        buildOptions: RunBuildOptions;
+        result?: TtscBuildResult;
+    };
+    /**
+     * Await project-input publication before handing a prepared build to its
+     * compiler or resident check owner. Publication rejection propagates.
+     *
+     * @evidence contracts/common.md#principled-implementation The asynchronous runner joins the same preparation sequence's project-input handoff before its result becomes available.
+     * @evidence contracts/common.md#clear-and-simple-design The companion changes completion mode while keeping diagnostic recovery, emit policy and discovery in one sequence.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts An unsettled or rejected publication cannot become successful preparation.
+     * @evidence contracts/common.md#meaningful-documentation Native prose identifies the publication barrier and propagated failure.
+     * @evidence contracts/portability.md#os-neutral-implementation Native discovery and selected paths remain with the shared preparation sequence.
+     * @evidence contracts/performance.md#efficient-algorithms One runner advances the preparation handoff once, retaining the shared discovery and diagnostic work costs.
+     * @evidence contracts/performance.md#reuse-equivalent-work The supplied resolved context remains authoritative throughout preparation and its awaited handoff.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources The current preparation state survives only until the callback settles or fails; resident handles belong to the caller.
+     */
+    export function prepareBuildExecutionAsync(...args: Parameters<typeof prepareBuildExecution>): Promise<ReturnType<typeof prepareBuildExecution>>;
+    /**
+     * Prepare one selected execution, yielding its discovered project topology
+     * before the caller may begin compilation.
+     *
+     * @evidence contracts/common.md#principled-implementation Setup failures retain their existing recovery policy; successful discovery suspends at the owning watch handoff before returning build options.
+     * @evidence contracts/common.md#clear-and-simple-design One preparation sequence serves synchronous, asynchronous and composed build entries.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts The sequence publishes actual native discovery and preserves failure results instead of fabricating completed registration.
+     * @evidence contracts/common.md#meaningful-documentation Native prose states selection ownership and the barrier before compilation.
+     * @evidence contracts/portability.md#os-neutral-implementation Project-input discovery delegates native processes and path reconciliation to their existing boundaries.
+     * @evidence contracts/performance.md#efficient-algorithms Preparation retains one timing update, option projection and optional native discovery; callback completion adds one suspension rather than repeated discovery.
+     * @evidence contracts/performance.md#reuse-equivalent-work The resolved context and setup result are passed to the next phase without another plugin load.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources Build-local options and discovered snapshot remain live during publication; the sequence acquires no resident handle.
+     */
+    export function prepareBuildExecutionSteps(options: RunBuildOptions, timing: BuildTiming.BuildTiming, execution: ReturnType<typeof resolveExecutionContext>, setupStartedAt: bigint): WatchInputPublication.Sequence<{
+        buildOptions: RunBuildOptions;
+        result?: TtscBuildResult;
+    }>;
+    /**
+     * Run the compile phase of a prepared build.
+     *
+     * With native plugins, check-stage hosts run first and a failure stops the
+     * build (with TypeScript diagnostics collected separately when the host did
+     * not report them); transform-stage hosts then emit through one shared host.
+     * Without plugins, TypeScript-Go runs directly.
+     *
+     * The supported format lane supplies emit:false and returns after configured
+     * checks without a later type-check or transform pass; conflicting internal
+     * emit/format selections are not validated here. Launch and compatibility
+     * errors may throw. Required emit provenance keeps the selected producer: an
+     * opted-in native host reports its captured generation, while the direct
+     * compiler adapter admits only a stable observed selection and supported
+     * output layout. Unknown ownership remains explicit for consumers rather than
+     * guessed. Native runtime stages share one invocation-owned read-once view;
+     * configured checks followed by the exact installed compiler emit through its
+     * matching native target, while custom compiler executables remain
+     * delegated.
+     *
+     * @evidence contracts/common.md#principled-implementation Ordered checks block emit on failure and retain negotiated same-generation input observations for the actual check verb; effectful fix/format results keep their distinct command contract without fabricated reusable check metadata; transforms use one compatible host. Normally completed native partial emission and supported stable external emission can retain actual-write provenance alongside unchanged nonzero status, while interrupted or unknown generations establish no proof.
+     * @evidence contracts/common.md#clear-and-simple-design This dispatcher owns phase policy while argv, spawning, normalization and fallback comparison remain shared helpers used by one-shot and watch lanes.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Format bypass follows its write-only contract; capability-based diagnostics/provenance and failure fallback preserve supported producer semantics without plugin-name shortcuts, foreign mutation or filename-based ownership guesses.
+     * @evidence contracts/common.md#meaningful-documentation Native prose states ordering, format effects and thrown boundary failures; branch comments explain nonobvious emission and display policies.
+     * @evidence contracts/portability.md#os-neutral-implementation Commands preserve native executable/argv/cwd boundaries; provenance uses a canonical unique temporary directory and absolute native wire paths without post-compile realpath reconstruction or OS-derived case folding.
+     * @evidence contracts/performance.md#efficient-algorithms Plugin/stage selection scans the configured population; each command includes argv/env publication and native runtime probes under its helpers. Required proof adds artifact or external inspection/JSON/source-executable observation work, plus association/path processing. Native runtime snapshot stages parse the preceding full document and dirty stages serialize/write its complete captured population. Accumulating phase reports can recopy earlier bytes; there is no supplied bound on total reports, proof bytes or child duration.
+     * @evidence contracts/performance.md#reuse-equivalent-work A check host declaring TypeScript diagnostics avoids an equivalent extra successful check, while compatible transform plugins share one host; effectful configured checks still execute in order. Captured answers are shared only across the sequential native stages of this invocation, independently of later cache admission.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources Phase results and command/proof records stay build-local and returned data transfer to the caller, with uncapped report/association bytes. Native proof setup observes ownership before finally, so setup failure can leave allocation unclaimed; accepted artifacts reach identity-checked cleanup attempts. Replaced parents remain untouched. Cleanup aggregates an earlier throw or nonzero result; other cleanup errors propagate without certifying release. The snapshot coordinator attempts identity-checked transport cleanup and retains an original error or completed result when cleanup fails. Captured text and full document buffers follow reached input bytes without a cap. Delegated capture/descendant release remains with its owner; no resident history is retained here.
+     */
+    export function runPreparedBuild(options: RunBuildOptions, timing: BuildTiming.BuildTiming, execution: ReturnType<typeof resolveExecutionContext>, buildOptions: RunBuildOptions): TtscBuildResult;
+    /**
+     * Plan a no-emit check whose compiler host already links the check adapter.
+     * Different compiler arguments, write commands and stand-alone hosts keep
+     * their ordinary dispatch.
+     *
+     * @evidence contracts/common.md#principled-implementation The native build records the actual linked adapter, and matching compiler arguments admit a common Program for ordinary analysis only.
+     * @evidence contracts/common.md#clear-and-simple-design Both one-shot and resident checks use the same plan and existing argument composers.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts The plan never guesses compatibility from a plugin name or alters the compiler options to make the hosts agree.
+     * @evidence contracts/common.md#meaningful-documentation The comment states the native ownership, argument equivalence, and no-write conditions.
+     * @evidence contracts/portability.md#os-neutral-implementation Native paths remain separate arguments and SidecarEnvironment owns native environment-name equivalence.
+     * @evidence contracts/performance.md#efficient-algorithms The planner scans the current descriptors and compares only command-specific options before composing the accepted arguments.
+     * @evidence contracts/performance.md#reuse-equivalent-work A shared check prepares one compiler argument payload. The command and linked registration environment use the same manifest.
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The caller receives the arguments and owns any later child process.
+     */
+    export function planSharedNativeCheck(options: RunBuildOptions, execution: ReturnType<typeof resolveExecutionContext>): SharedCheck | undefined;
+    /**
+     * Run the shared check once and return that Program's diagnostics and
+     * workspace report. The caller applies its ordinary diagnostic recovery and
+     * delegated-project policy after the process finishes.
+     *
+     * @evidence contracts/common.md#principled-implementation A single native check supplies both consumer diagnostic stages and the delegated-project metadata.
+     * @evidence contracts/common.md#clear-and-simple-design The runner shares the native command and observation boundary used by one-shot checks while retaining caller-owned recovery.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts No second native check is dispatched here and no missing workspace observation is inferred.
+     * @evidence contracts/common.md#meaningful-documentation The comment states the source of the report and which policy belongs to the caller.
+     * @evidence contracts/portability.md#os-neutral-implementation Project roots and observation artifacts pass through the native spawn helpers.
+     * @evidence contracts/performance.md#efficient-algorithms One child receives the prepared arguments, plus an observation file when workspace delegation is enabled.
+     * @evidence contracts/performance.md#reuse-equivalent-work The native check reuses its owning Program for the two stages. This runner does not cache results across requests.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources The native observation boundary owns the artifact cleanup; the returned report belongs to the caller.
+     */
+    export function runSharedNativeCheck(plan: NonNullable<ReturnType<typeof planSharedNativeCheck>>, execution: ReturnType<typeof resolveExecutionContext>, timing: BuildTiming.BuildTiming): TtscBuildResult;
+    /**
+     * Complete a synchronous emit and reject asynchronous source handoffs.
+     *
+     * @evidence contracts/common.md#principled-implementation The common emit sequence owns the actual admission, check and dispatch decisions.
+     * @evidence contracts/common.md#clear-and-simple-design The synchronous entry point supplies only the watch completion policy.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts A pending asynchronous registration cannot be treated as complete.
+     * @evidence contracts/common.md#meaningful-documentation The prose states the synchronous boundary.
+     * @evidenceExclude contracts/portability.md#os-neutral-implementation Completion selects no paths or native arguments.
+     * @evidence contracts/performance.md#efficient-algorithms Iteration resumes once per source handoff.
+     * @evidence contracts/performance.md#reuse-equivalent-work The watch and synchronous caller run one emission algorithm.
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The wrapper holds no session state.
+     */
+    export function runPreparedEmitPhase(...args: Parameters<typeof runPreparedEmitSteps>): TtscBuildResult;
+    /**
+     * Run the emit phase after check plugins and delegated workspace checks have
+     * succeeded. Shared by one-shot builds and emitting watch cycles so transform
+     * hosts, snapshot compilation and direct TypeScript-Go emission follow one
+     * policy. Once a complete check of the Program has passed, the emitting
+     * compiler runs with `--noCheck` rather than checking every file again.
+     *
+     * @evidence contracts/common.md#principled-implementation Transform hosts share one compatibility-checked process, snapshot emit preserves the native VFS contract, and direct compiler emission honors diagnostic gating and private watch incremental state.
+     * @evidence contracts/common.md#clear-and-simple-design One shared emit phase serves both `runPreparedSnapshotBuild` and `ResidentCheckWatchSession`, avoiding duplicated emit dispatch.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Unacknowledged transform failures still trigger recovery diagnostics; watch incremental flags remain gated by `WatchIncrementalArgs.select`.
+     * @evidence contracts/common.md#meaningful-documentation Native prose identifies the shared one-shot and watch callers and the precondition that checks already passed.
+     * @evidence contracts/portability.md#os-neutral-implementation Delegates native process spawning and path resolution to `buildWithNativeCompilerPlugins`, `runSnapshotCompilerBuild` and `runTsgoBuild`.
+     * @evidence contracts/performance.md#efficient-algorithms Dispatches directly to the selected emit producer without re-running check plugins; watch cycles can reuse upstream incremental build info on direct `tsgo` emits.
+     * @evidence contracts/performance.md#reuse-equivalent-work Reuses the already-passed check output and resolved execution context without a second check pass when check plugins reported TypeScript diagnostics; a passed complete check, acknowledged by a check host or run as the independent no-emit pass, lets the emitting compiler skip its own semantic check.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources Result buffers transfer to the caller; no resident handle is acquired here.
+     */
+    export function runPreparedEmitSteps(buildOptions: RunBuildOptions, execution: ReturnType<typeof resolveExecutionContext>, checked: TtscBuildResult, compilers: readonly ITtscLoadedNativePlugin[], timing: BuildTiming.BuildTiming): WatchInputPublication.Sequence<TtscBuildResult>;
+    /**
+     * Run the transform hosts of an analysis-only build after its check-stage
+     * plugins succeeded, or return undefined when the selection has none.
+     *
+     * A transform host's `check` verb is the only producer of its own findings
+     * (an invalid typia call site, for example), so an analysis build still runs
+     * it once. Its output follows the check plugins' output, and a failed host
+     * that did not acknowledge a complete TypeScript report gets the independent
+     * no-emit recovery pass. The one-shot build and the resident check watch both
+     * use this, so a watch cycle reports what a one-shot `ttsc --noEmit` reports
+     * for the same files (#1864).
+     *
+     * @evidence contracts/common.md#principled-implementation The selected transform-stage plugins share one host verified by assertSharedHostCompatibility, and the established check verb, diagnostic acknowledgement and failure recovery decide the result.
+     * @evidence contracts/common.md#clear-and-simple-design One operation owns the analysis transform phase for both callers, so the one-shot and resident lanes cannot drift apart.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts A failed host never becomes success, and its unacknowledged report never suppresses the recovery pass.
+     * @evidence contracts/common.md#meaningful-documentation Native paragraphs state why the host still runs, how its output is ordered, and which callers share the phase.
+     * @evidence contracts/portability.md#os-neutral-implementation Execution is delegated to runNativePluginCommand, which keeps the native binary, argv and cwd separate.
+     * @evidence contracts/performance.md#efficient-algorithms One filter over the selected plugins and, when any is a transform, one host run plus output merging; the recovery pass runs only after an unacknowledged failure.
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work A transform host loads its own Program per run; nothing here is retained between runs.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources The returned result transfers to the caller; no process or buffer is retained.
+     */
+    export function runAnalysisTransformHosts(buildOptions: RunBuildOptions, execution: ReturnType<typeof resolveExecutionContext>, checked: TtscBuildResult, timing: BuildTiming.BuildTiming): TtscBuildResult | undefined;
+    /**
+     * Merge a transform host's result with earlier checks. A failing host that
+     * did not report its complete compiler diagnostics needs a recovery check.
+     *
+     * @evidence contracts/common.md#principled-implementation The actual transform status and diagnostic acknowledgement decide whether to collect additional TypeScript diagnostics. Both phases report relative to the selected project root.
+     * @evidence contracts/common.md#clear-and-simple-design A shared completion step serves analysis, emit and resident transform results. The process caller retains transport and timing ownership.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts A transform failure keeps its status. Only a complete report from that host can avoid recovery after a failure.
+     * @evidence contracts/common.md#meaningful-documentation The comment states the merge and recovery boundary.
+     * @evidence contracts/portability.md#os-neutral-implementation The selected native project root anchors diagnostic paths. The delegated recovery check owns executable and argument resolution.
+     * @evidence contracts/performance.md#efficient-algorithms One result merge compares eligible reports from the two phases. Additional compiler work runs only for a failed response without a complete diagnostic acknowledgement.
+     * @evidence contracts/performance.md#reuse-equivalent-work A completed compiler report from the transform stands for the recovery diagnostic pass.
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The merged result transfers to the caller and this step retains no process or historical reports.
+     */
+    export function completeNativeTransform(checked: TtscBuildResult, compiled: TtscBuildResult, buildOptions: RunBuildOptions, execution: ReturnType<typeof resolveExecutionContext>): TtscBuildResult;
+    /**
+     * Answer a forwarded terminal flag whose meaning precedes a project, when no
+     * project can be resolved.
+     *
+     * `ttsc --init` exists to write the starter `tsconfig.json`, and `ttsc --all`
+     * / `ttsc -?` only print tsgo's help: none of them needs a project, so a
+     * project-resolution failure must not stop them. The classification is
+     * `FLAG_SCHEMA`'s (`terminal` + `projectFree`), so marking a further flag
+     * project-free needs no edit here.
+     *
+     * A resolvable project keeps the established lane untouched: the build path
+     * still forwards the flag with `-p <tsconfig>` from the project root, so
+     * `ttsc --init` inside an existing project still reports tsgo's TS5054
+     * instead of writing a second config into the current directory. Returns
+     * `null` when this lane does not apply.
+     *
+     * @evidence contracts/common.md#principled-implementation Schema project-free terminal semantics permit compiler execution after any project resolution failure; an existing selected project returns null so its ordinary compiler answer remains authoritative.
+     * @evidence contracts/common.md#clear-and-simple-design A narrow early lane probes project availability before direct terminal execution and leaves all project-dependent builds to shared preparation.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts The caught resolution failure is legitimate only for commands not requiring a project; ordinary compilation failures do not enter this bypass.
+     * @evidence contracts/common.md#meaningful-documentation Native paragraphs explain project-independent commands, existing-project behavior and null applicability; the catch comment states its deliberate broad premise.
+     * @evidence contracts/portability.md#os-neutral-implementation Invocation cwd is resolved natively and spawnNative receives executable/argv separately with platform-aware environment merging.
+     * @evidence contracts/performance.md#efficient-algorithms Flag selection scans forwarded argument/name text before config IO. An applicable lane includes native cwd/config resolution, binary lookup, argv/env composition without runtime capability work (#1726), complete captured output and diagnostic normalization; one requested command does not bound its native duration or output bytes.
+     *
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work A project probe and effectful terminal invocation establish no retained or shared cross-request result.
+     *
+     * @evidence contracts/performance.md#bound-retention-and-release-resources Returned output and diagnostics transfer to the caller without retaining a child handle or config history here. No timeout or output ceiling is supplied; delegated native capture/probe cleanup may be best effort and does not certify descendant release.
+     */
+    export function runProjectFreeTerminalFlag(options: RunBuildOptions): TtscBuildResult | null;
+    /**
+     * A tsconfig-level `noEmit: true` is an analysis-only build unless the user
+     * explicitly asks `ttsc --emit` to override it. Treat it like CLI `--noEmit`
+     * before composing tsgo/native-host arguments so ttsc does not add emit-only
+     * guards around projects that cannot emit.
+     *
+     * @evidence contracts/common.md#principled-implementation An explicit emit selection takes precedence; only absent selection combined with project noEmit maps to analysis-only options.
+     * @evidence contracts/common.md#clear-and-simple-design A small shared option adapter applies project policy once before either native or direct argument composition.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts This reflects declared project and caller policy instead of special-casing particular configs or mutating compiler internals.
+     * @evidence contracts/common.md#meaningful-documentation Native prose explains explicit override precedence and why application precedes argument composition.
+     *
+     * @evidenceExclude contracts/portability.md#os-neutral-implementation Selecting an emit boolean accesses no native filesystem, path or process boundary.
+     *
+     * @evidence contracts/performance.md#efficient-algorithms Two scalar checks return the original options when possible; only a changed policy requires a shallow copy of option fields.
+     *
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work This policy adapter does not coordinate a repeated producer or persistent result.
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Option ownership remains with the caller and no retained state or handle is acquired.
+     */
+    export function applyProjectNoEmit(options: RunBuildOptions, execution: ReturnType<typeof resolveExecutionContext>): RunBuildOptions;
+    /**
+     * Whether a check-stage host declares reporting TypeScript's diagnostics, in
+     * which case another pass can duplicate already-reported diagnostics. This
+     * trusts an explicit descriptor contract; it does not independently measure
+     * the completed host's diagnostic completeness or success.
+     *
+     * @evidence contracts/common.md#principled-implementation Only check-stage descriptors explicitly declaring TypeScript diagnostic reporting satisfy the predicate; transform metadata cannot supply that declaration. The dispatcher owns when it may trust this contract rather than treating a true predicate as observed runtime completeness.
+     * @evidence contracts/common.md#clear-and-simple-design One capability query is shared by both analysis and emission orchestration rather than duplicating plugin classifications.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Descriptor semantics drive diagnostic policy without recognizing particular plugin names or trusting a previous passing example.
+     * @evidence contracts/common.md#meaningful-documentation Native prose gives the declared reporting premise and why a redundant type check should be avoided.
+     *
+     * @evidenceExclude contracts/portability.md#os-neutral-implementation Inspecting stage/reporting metadata does not access native paths or processes.
+     *
+     * @evidence contracts/performance.md#efficient-algorithms A short-circuit scan performs O(plugin count) scalar checks without allocating a filtered population.
+     * @evidence contracts/performance.md#reuse-equivalent-work This predicate identifies the descriptor guarantee that permits a completed check's TypeScript diagnostics to serve the following build phase; the owning dispatcher determines when it applies.
+     *
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The capability query retains no descriptor history or process handle.
+     */
+    export function checkPluginsReportTypeScriptDiagnostics(plugins: readonly ITtscLoadedNativePlugin[]): boolean;
+    /**
+     * Preserve a failed plugin's output and status while collecting TypeScript
+     * diagnostics through an independent no-emit pass.
+     *
+     * A sidecar can fail before it loads the project Program, including when a Go
+     * panic or another runtime error terminates the process. The plugin failure
+     * must still block emit, but it must not hide unrelated errors in the user's
+     * TypeScript source. The fallback runs only after a plugin failure, skips
+     * modes whose contract intentionally omits diagnostics, and avoids appending
+     * a batch the plugin already reported itself. A returned recovery preserves
+     * the original status; secondary compiler/environment/normalization errors
+     * can propagate before that result merge. NoEmit prevents compiler emission,
+     * not unrelated native/cache effects or incremental metadata writes.
+     *
+     * Check and transform hosts can skip this pass after acknowledging their
+     * complete Program report with this invocation's private token. Error output
+     * alone can precede Program loading. The acknowledgement avoids checking a
+     * different Program without linked plugins and with each referenced project
+     * read from its declaration outputs. Legacy hosts keep recovery.
+     *
+     * @evidence contracts/common.md#principled-implementation An independent no-emit pass adds only unreported diagnostics, seeds an otherwise unstructured plugin failure when needed and restores the original failure status after output merging.
+     * @evidence contracts/common.md#clear-and-simple-design Recovery policy, compiler execution and diagnostic identity comparison are separate shared operations, with one result merge preserving the failed producer's ownership.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts The second pass addresses a supported failed-sidecar reporting gap; it never retries emission or converts the plugin failure into a successful build.
+     * @evidence contracts/common.md#meaningful-documentation Native paragraphs explain independent diagnostics, blocked emission, excluded modes and duplicate suppression; the seeding comment explains structured-consumer visibility.
+     * @evidence contracts/portability.md#os-neutral-implementation Compiler execution uses the selected native binary/cwd; diagnostic filenames normalize against the same project root through the shared parser.
+     * @evidence contracts/performance.md#efficient-algorithms Excluded modes use scalar checks and the delegated forwarded-frame terminal selector. Applicable recovery adds option copy/pretty filtering, one native compiler check, indexed diagnostic/text selection and output merging; argument/environment/path/report bytes and child runtime remain inputs to the work.
+     * @evidence contracts/performance.md#reuse-equivalent-work Existing reported diagnostics suppress equivalent fallback reports, while failed plugin execution cannot guarantee a complete Program check and therefore cannot replace this independent pass.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources The fallback runs synchronously without a timeout supplied here. Intermediate failure/check/selected records and text remain live through merge; returned records transfer to the caller and no historical cache is retained. Delegated capture release is best effort, not a certificate that native descendants or failed cleanup resources were released.
+     */
+    export function appendTypeScriptDiagnosticsAfterPluginFailure(failure: TtscBuildResult, options: RunBuildOptions, execution: ReturnType<typeof resolveExecutionContext>): TtscBuildResult;
+    /**
+     * Run `tsgo -p <tsconfig> [extraArgs]` and return the normalized result. Used
+     * for the no-emit type-check pass that precedes file emission.
+     *
+     * `extraArgs` follow the forwarded flags: they are this pass's own contract
+     * (`--noEmit`), and a runtime build that re-enables emit after the user's
+     * flags must not turn its check pass into a second emit.
+     *
+     * A caller that passed `--listFiles` names `programFiles`: the printed list
+     * then becomes the result's `programFiles`, and `"hidden"` also removes it
+     * from the displayed output.
+     *
+     * @evidence contracts/common.md#principled-implementation Pass-owned extra flags follow forwarded flags, so noEmit cannot be overridden into accidental emission; output isolation remains final even for incremental build information.
+     * @evidence contracts/common.md#clear-and-simple-design One synchronous compiler boundary composes diagnostics/threading and delegates normalization, serving all independent check operations.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Supported compiler options express the check contract without intercepting writes or replacing compiler APIs; spawn errors remain errors.
+     * @evidence contracts/common.md#meaningful-documentation Native prose explains the no-emit use and load-bearing argument precedence.
+     * @evidence contracts/portability.md#os-neutral-implementation spawnNative uses the selected executable, separate argv and project cwd; environment composition handles native variable aliases and output text decoding is explicit UTF-8.
+     * @evidence contracts/performance.md#efficient-algorithms One argv composition includes delegated option-presence classification, threading/isolation text and argument copies. Environment composition only layers variables; the compiler reads no Node selection, so no runtime capability probe precedes the launch (#1726). Complete capture/decoding and diagnostic normalization follow. Work/storage depend on argument/env/path/report bytes and native child work, without an asserted measured cost ranking.
+     *
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work This executes the requested compiler pass; equivalence with other phases must be established by orchestration rather than caching a result here.
+     *
+     * @evidence contracts/performance.md#bound-retention-and-release-resources The synchronous compiler call has no timeout or output-byte ceiling supplied here. Output/diagnostic records transfer to the caller; delegated file capture attempts cleanup with suppressed errors, so native release and inherited descendants are not certified by returning.
+     */
+    export function runTsgo(execution: ReturnType<typeof resolveExecutionContext>, extraArgs: readonly string[], options: RunBuildOptions, programFiles?: "displayed" | "hidden"): TtscBuildResult;
+    /**
+     * Run one watch cycle's upstream no-emit check and report the Program it
+     * loaded.
+     *
+     * The same `tsc` run answers `--listFiles`, so the cycle's topology learns
+     * the root project's membership without a second compiler run (#1865); the
+     * list stays visible when the user's own options enable `listFiles`. When the
+     * session supplies a private build-info file and the effective options choose
+     * no incremental state or emitted-file listing of their own (`incremental`,
+     * `composite`, `tsBuildInfoFile` or `listEmittedFiles`), the run keeps
+     * upstream incremental state there, so a later cycle re-checks only what the
+     * compiler finds affected (#1866). A plugin-free project is still compiled by
+     * the installed `tsc` alone, and the file lives outside the project and its
+     * cache. Unreadable effective options leave the run non-incremental rather
+     * than guessing.
+     *
+     * @evidence contracts/common.md#principled-implementation Membership is the upstream compiler's own `--listFiles` answer for this run, and incremental state is the upstream `--incremental` program; the user's explicit incremental choices are forwarded untouched.
+     * @evidence contracts/common.md#clear-and-simple-design runTsgo owns the process and list separation; this operation only selects the cycle's flags from the effective options.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts No diagnostic is cached by ttsc: the compiler decides what is affected and replays its own per-file diagnostics, and unreadable options select the plain run.
+     * @evidence contracts/common.md#meaningful-documentation Native prose states both flags' purpose, the user-option precedence and where the state lives.
+     * @evidence contracts/portability.md#os-neutral-implementation The build-info path is a native absolute path passed as one argv element; listed paths are resolved with path.resolve.
+     * @evidence contracts/performance.md#efficient-algorithms One effective-option read (a compiler query only for response files) and one compiler run; list separation is linear in stdout lines.
+     * @evidence contracts/performance.md#reuse-equivalent-work The upstream build info carries per-file check results across cycles of one session, and the reported list replaces the topology's own listing.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources The build-info file belongs to the session that supplied it; the returned list transfers to the caller.
+     */
+    export function runWatchTypeCheck(execution: ReturnType<typeof resolveExecutionContext>, options: RunBuildOptions, buildInfoFile: string | undefined): TtscBuildResult;
+    /**
+     * Identify a compiler whose configuration can run in the project's native
+     * host. An explicit override qualifies when it names the installed binary.
+     *
+     * @evidence contracts/common.md#principled-implementation Package selection proves native host authority. Overrides compare physical paths against project resolution with the override cleared.
+     * @evidence contracts/common.md#clear-and-simple-design Private config placement and host execution use the same compiler test.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts An unresolved override stays external without guessing its capabilities from a filename or version.
+     * @evidence contracts/common.md#meaningful-documentation Defines when an override can use the installed compiler's host.
+     * @evidence contracts/portability.md#os-neutral-implementation Native realpath compares underlying binary spellings and the environment merger handles native name identity.
+     * @evidence contracts/performance.md#efficient-algorithms Ordinary package selections return immediately. Overrides pay project package lookup and two physical path reads.
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work An override or installed package can move between calls.
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The predicate owns no retained state or open handle.
+     */
+    export function isProjectCompiler(projectRoot: string, tsgo: ReturnType<typeof resolveTsgo>, environment: NodeJS.ProcessEnv | undefined): boolean;
+    /**
+     * Retain emitted-file metadata while displaying only user-selected listing.
+     * The caller supplies the original effective option before internally added
+     * reporting flags. Status, diagnostics and other producer facts are
+     * preserved. The supported tsgo producer reports absolute emitted paths. When
+     * listing is hidden, remaining stdout uses LF separators and loses trailing
+     * newlines; this transformation does not preserve every original output
+     * byte.
+     *
+     * @evidence contracts/common.md#principled-implementation TSFILE lines establish reported emitted files, while the original effective boolean alone owns their user-visible display; internal reporting does not enable the user's option.
+     * @evidence contracts/common.md#clear-and-simple-design One pure operation separates metadata collection from display and is shared by the actual direct compiler build path.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts No producer status or diagnostic is replaced, and option presence is not substituted for the effective config and ordered assignment value.
+     * @evidence contracts/common.md#meaningful-documentation Native prose explains original option ownership, internally added reporting and retained producer facts.
+     * @evidence contracts/portability.md#os-neutral-implementation Reported paths are interpreted with native path.resolve, not URL or inode identity. The supported tsgo TSFILE producer supplies normalized absolute paths from its Program cwd; relative malformed reports would instead use this process cwd and are not certified by that protocol. No filesystem capability or existence is queried here.
+     * @evidence contracts/performance.md#efficient-algorithms Absent TSFILE markers return immediately without splitting output; otherwise one line pass extracts absolute emitted paths and optionally builds the stripped output text, with native path normalization for matched records and result property copying. Processing and transient text/path storage follow output and reported path bytes; there is no output-size ceiling here.
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Each completed producer result has its own bytes and requested display value; no history or shared computation is retained.
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The copied result and emitted-file array transfer to the caller without retaining a process or handle.
+     */
+    export function applyEmittedFileListing(result: TtscBuildResult, displayListing: boolean): TtscBuildResult;
+    /**
+     * Add delegated diagnostics without making a sibling own the consumer's
+     * result metadata.
+     *
+     * The consumer's check stages report the workspace projects they delegated;
+     * the hook checks them and its output follows the consumer's, whether or not
+     * the consumer failed. One-shot builds and the resident watch both finish a
+     * check through this step.
+     *
+     * @evidence contracts/common.md#principled-implementation Delegation comes from the consumer's own check report, and the delegated status gates the build as the consumer's does.
+     * @evidence contracts/common.md#clear-and-simple-design One completion step serves the one-shot pipeline and the resident watch, so both lanes append delegated output identically.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Delegated checks run after a consumer failure instead of being skipped, and keep the consumer's result metadata.
+     * @evidence contracts/common.md#meaningful-documentation The paragraphs state where delegation comes from, the ordering of output and the shared lanes.
+     * @evidence contracts/portability.md#os-neutral-implementation The consumer supplies the selected execution's native root for interpreting its own diagnostic paths. Configs pass through as reported. The hook owns path identity.
+     * @evidence contracts/performance.md#efficient-algorithms Appending copies the two outputs once; the hook's checks are its own cost.
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Reuse of delegated results belongs to the supplied hook.
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The step returns a new result and retains nothing.
+     */
+    export function completeWorkspaceChecks(result: TtscBuildResult, consumer: TtscBuildResult, options: RunBuildOptions, tsconfig: string, projectRoot?: string): TtscBuildResult;
+    /**
+     * Asynchronous counterpart to {@link completeWorkspaceChecks} for watch cycles
+     * whose delegated projects run asynchronously through resident sessions.
+     * Falls back to `checkWorkspaceProjects` when only a synchronous hook is
+     * supplied.
+     *
+     * @evidence contracts/common.md#principled-implementation Delegates to `checkWorkspaceProjectsAsync` when supplied and otherwise preserves synchronous `checkWorkspaceProjects`, merging output and status identically.
+     * @evidence contracts/common.md#clear-and-simple-design Shares `mergeWorkspaceCheckResult` with the synchronous step so output assembly cannot drift.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Delegated checks still run after a consumer failure and gate the final status without dropping consumer metadata.
+     * @evidence contracts/common.md#meaningful-documentation Native prose identifies async hook precedence and sync fallback.
+     * @evidence contracts/portability.md#os-neutral-implementation The consumer passes native config paths and its diagnostic directory to the hook, which owns path resolution.
+     * @evidence contracts/performance.md#efficient-algorithms One await on the delegated hook plus one result merge; lets watch sessions keep delegated projects resident off the synchronous blocking path.
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Reuse belongs to the supplied workspace watch hook.
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Returns a new merged result and retains nothing.
+     */
+    export function completeWorkspaceChecksAsync(result: TtscBuildResult, consumer: TtscBuildResult, options: RunBuildOptions, tsconfig: string, projectRoot?: string): Promise<TtscBuildResult>;
+    /**
+     * Ask every check-stage host that declares the `projectInputs` capability for
+     * the files its rules read beyond the TypeScript Program, and merge the
+     * answers into one snapshot for watch and cache invalidation.
+     *
+     * Launch, nonzero query results and invalid snapshots throw instead of
+     * leaving a declared dependency unwatched. The selected project root must
+     * agree with every contributing snapshot after filesystem identity
+     * resolution.
+     *
+     * @evidence contracts/common.md#principled-implementation Only capable check hosts are queried, their JSON and native paths are validated, and identity-based merging rejects contributions anchored at another project.
+     * @evidence contracts/common.md#clear-and-simple-design Discovery owns host selection/execution while parsing and alias-preserving reconciliation remain dedicated operations.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Unsupported hosts are not probed by guessed names, and invalid query output is rejected instead of silently dropping declared dependencies.
+     * @evidence contracts/common.md#meaningful-documentation Native paragraphs explain dependency purpose, thrown query/validation failures and shared-root enforcement.
+     * @evidence contracts/portability.md#os-neutral-implementation Native spawning preserves cwd/argv and the path classifier plus identity resolver distinguish valid native spelling from physical filesystem equality.
+     * @evidence contracts/performance.md#efficient-algorithms Selection scans P plugins; each capable check host runs once after argv/env publication and delegated runtime probes. Complete output read/JSON/path validation and identity resolution include native capability/ancestor lookup and path-text costs. Merging indexes identities/aliases and sorts unique plus declared spellings; native duration and report bytes are not capped here.
+     * @evidence contracts/performance.md#reuse-equivalent-work A single merge identity context reuses repeated path resolution across hosts; each host query remains necessary because its rules may contribute distinct effect-dependent inputs.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources Snapshots and identity memoization grow with contributed path/alias bytes during synchronous discovery; the result transfers to the watch/cache caller. No process timeout or report ceiling is supplied here. Native capture/probe cleanup remains delegated and may be best effort; returning a snapshot does not certify descendant release.
+     */
+    export function discoverNativeProjectInputs(options: TtscBuildOptions, execution: ReturnType<typeof resolveExecutionContext>): ITtscProjectInputSnapshot;
+    /**
+     * Spawn a single native plugin binary with the given args and return the
+     * normalized build result. `label` is used in the thrown error message so the
+     * caller's context (e.g. `"ttsc.check"` or `"ttsc.build"`) is preserved.
+     *
+     * Nonzero exits are results; launch failures throw. Timing records the
+     * returned spawn result before its launch error is reported. Environment,
+     * capture/read or other thrown failures can occur before timing is recorded;
+     * the elapsed interval also includes environment preparation, not only
+     * execution of the selected plugin. Transform dispatch publishes a fresh
+     * private completion token and consumes its acknowledgement before returning
+     * output. Other phases cannot inherit that token or certify the transform
+     * host's complete diagnostic report.
+     *
+     * @evidence contracts/common.md#principled-implementation The selected plugin receives the composed invocation context; only an emitting watch build child receives the write-if-changed opt-in. Actual exit status/output become a normalized result while native launch errors remain thrown failures.
+     * @evidence contracts/common.md#clear-and-simple-design One command boundary owns environment publication, timing and output normalization for native build and check phases.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Execution uses the loaded binary and supported protocol rather than patching its implementation or manufacturing success on launch failure.
+     * @evidence contracts/common.md#meaningful-documentation Native prose distinguishes result failures, thrown launch failures and error/timing label attribution.
+     * @evidence contracts/portability.md#os-neutral-implementation spawnNative receives executable and argv separately with native project cwd; platform-aware environment helpers publish compiler/context payloads without shell interpolation.
+     * @evidence contracts/performance.md#efficient-algorithms The interval includes environment key scans, linked payload serialization and delegated runtime capability probes before plugin launch. Argv/native work, complete capture/decode, timing label formatting and diagnostic normalization follow their actual text/record sizes; one wrapper call does not bound native duration or output bytes.
+     *
+     * @evidenceExclude contracts/performance.md#reuse-equivalent-work A requested effectful plugin command cannot be reused merely because argv matches; scheduling and shared-host compatibility belong to orchestration.
+     *
+     * @evidence contracts/performance.md#bound-retention-and-release-resources Timing lines stay in the build-owned ledger and returned diagnostic/output records transfer to the caller. No timeout or output ceiling is supplied here; delegated capture cleanup is best effort and does not certify native descendant release. This wrapper stores no child handle or historical result.
+     */
+    export function runNativePluginCommand(plugin: ITtscLoadedNativePlugin, args: readonly string[], options: RunBuildOptions, execution: ReturnType<typeof resolveExecutionContext>, label: string, timing: BuildTiming.BuildTiming, timingLabel: string, tsgoArgs?: string, linkedManifest?: Parameters<typeof publishLinkedTransformPlugins>[2]): TtscBuildResult;
+    /**
+     * Resolve all runtime context needed for a build: cwd, tsconfig path, project
+     * root, tsgo binary location, and the loaded native plugin list. Centralised
+     * here so every code path in `runBuild` shares the same resolution logic.
+     *
+     * A supplied resolvedProject preserves the caller's lexical project identity.
+     * Plugin admission, loading and watch-input callbacks inside the guarded
+     * acquisition branch become setup-failure results on error. Initial project/
+     * compiler resolution and final config-anchor resolution outside it may
+     * throw. A synchronous call requires synchronous watch-input handlers; use
+     * resolveExecutionContextAsync when registration returns a promise.
+     *
+     * @evidence contracts/common.md#principled-implementation One selected project supplies root, config and compiler policy; explicit resolvedProject preserves prior selection, and the guarded plugin admission/loading/watch-input callback branch is converted to a setup failure.
+     * @evidence contracts/common.md#clear-and-simple-design A single context carries compiler/project/plugin selection to all phases, with plugin acquisition isolated from project and executable resolution.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Loader failures remain explicit setup failures rather than empty successful plugin selection; preserving lexical project identity avoids mixed alias assumptions without patching filesystem APIs.
+     * @evidence contracts/common.md#meaningful-documentation Native paragraphs describe selected context, supplied-project meaning and the exact returned-versus-thrown failure boundary.
+     * @evidence contracts/portability.md#os-neutral-implementation Native path and binary resolvers select cwd/project/executables; TTSC_CACHE_DIR uses platform-aware environment lookup and already-selected project spelling is not independently canonicalized again.
+     * @evidence contracts/performance.md#efficient-algorithms Initial project resolution (unless supplied) and compiler selection precede plugin admission. Admission and loading can separately resolve entries; config bytes, module/native search, environment-name/path text and delegated source builds/capability probes remain call costs. The no-entry branch avoids loading but can invoke the supplied callback.
+     * @evidence contracts/performance.md#reuse-equivalent-work The supplied project reference and returned selection records serve multiple phases without a second top-level context acquisition. They are not a frozen filesystem or deep immutable snapshot; the build/session owns their continued authority, while source-artifact reuse follows loader validity.
+     *
+     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources This returns selection metadata rather than resident child handles; persistent plugin build caches are owned by the loader, while context lifetime belongs to the build/session.
+     */
+    export function resolveExecutionContext(options: TtscCommonOptions & {
+        emit?: boolean;
+        onWatchInputs?: TtscPluginSourceInputsHandler;
+        resolvedProject?: ITtscParsedProjectConfig;
+        tsconfig?: string;
+    }): {
+        compilerSelection: {
+            args: string[];
+            passthrough: string[];
+            compilerArgsCwd: string;
+            inspectionError: unknown;
+            inspectedArgs: string[];
+            observations: Map<string, string>;
+            project: ITtscParsedProjectConfig;
+            projectGuard: readonly string[];
+        };
+        cwd: string;
+        identities?: PluginContentIdentities.Store | undefined;
+        nativePlugins: ITtscLoadedNativePlugin[];
+        pluginLoad?: {
+            discoveryInputsComplete: boolean;
+            deferredHostInputs: string[];
+            descriptorReadsDeclared: boolean;
+            discoveryManifestProjections: Record<string, string>;
+            hostInputHashes: Record<string, string | null>;
+            hostInputRealpaths: Record<string, string | null>;
+            hostInputs: string[];
+            observationsComplete?: false;
+            workspaceReplayRequired?: true;
+            workspaceInputs?: ReturnType<typeof import("../../../internal/pluginSource").PluginBuildEnvironmentWitness.watchInputs>;
+            identities?: PluginContentIdentities.Store;
+            nativePlugins: ITtscLoadedNativePlugin[];
+            workspace?: {
+                plugins: Omit<ITtscLoadedNativePlugin, "binary">[];
+                link(sources: readonly string[]): string;
+                environment(): ReturnType<typeof import("../../../internal/pluginSource").PluginBuildEnvironmentWitness.watchInputs> | undefined;
+            };
+            compilerTarget?: import("../../../internal/pluginSource").CompilerTarget.Line;
+            pluginSources: Record<string, string>;
+            project: ITtscParsedProjectConfig;
+        } | undefined;
+        pluginConfigDir: string | undefined;
+        sharedCheck?: SharedCheck | null | undefined;
+        pluginSetupFailure: TtscBuildResult | undefined;
+        project: ITtscParsedProjectConfig;
+        projectNoEmit: boolean;
+        projectRoot: string;
+        rewriteRelativeImportExtensionsForEmit: boolean;
+        tsgo: {
+            binary: string;
+            packageJson: string;
+            packageRoot: string;
+            version: string;
+            gitHead?: undefined;
+            platformPackageJson?: undefined;
+        } | {
+            binary: string;
+            gitHead: string | undefined;
+            packageJson: string;
+            packageRoot: string;
+            platformPackageJson: string;
+            version: string;
+        };
+        tsconfig: string;
+    };
+    /**
+     * Resolve the selected execution after its plugin watch owner completes every
+     * source-baseline handoff. Rejection keeps the setup-failure policy.
+     *
+     * @evidence contracts/common.md#principled-implementation Awaited stepping shares project/compiler selection and the guarded acquisition branch while retaining each pre-read publication barrier.
+     * @evidence contracts/common.md#clear-and-simple-design The companion delegates to the same resolution sequence as the synchronous entry.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Plugin or watch publication failure remains an explicit setup failure rather than successful empty selection.
+     * @evidence contracts/common.md#meaningful-documentation Native prose distinguishes awaited source baselines and the existing returned setup-failure boundary.
+     * @evidence contracts/portability.md#os-neutral-implementation Selected native paths, compiler executable and effective environment retain the resolution sequence's platform boundaries.
+     * @evidence contracts/performance.md#efficient-algorithms Each publication is advanced once without repeating project resolution, plugin selection or source builds.
+     * @evidence contracts/performance.md#reuse-equivalent-work One returned selected context serves all following phases; loader records retain their own validity conditions.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources The current selection and loader generation remain retained until a handoff settles; resident children remain separately owned.
+     */
+    export function resolveExecutionContextAsync(options: Parameters<typeof resolveExecutionContext>[0]): Promise<ReturnType<typeof resolveExecutionContext>>;
+    /**
+     * Select one execution and suspend its plugin producer at watch handoffs. The
+     * no-plugin path also publishes its empty selection before returning.
+     *
+     * @evidence contracts/common.md#principled-implementation The existing guarded acquisition sequence yields the loader's pre-read barriers and converts thrown handoff failures into the same setup-failure result as loading errors.
+     * @evidence contracts/common.md#clear-and-simple-design Selection and final context assembly remain in one sequence for both completion modes.
+     * @evidence contracts/common.md#prohibited-implementation-shortcuts Empty plugin selection is published explicitly; rejected acquisition never becomes successful empty admission.
+     * @evidence contracts/common.md#meaningful-documentation Native prose states suspension and empty-selection behavior; the synchronous entry documents context and error ownership.
+     * @evidence contracts/portability.md#os-neutral-implementation Native resolution, effective environment identity and config-anchor selection use their existing owners without changing path spellings.
+     * @evidence contracts/performance.md#efficient-algorithms Initial project/compiler selection precedes optional plugin loading once; suspension does not add another discovery or source scan.
+     * @evidence contracts/performance.md#reuse-equivalent-work The resolved project, opened record store and acquired plugin list stay in the same invocation across publication.
+     * @evidence contracts/performance.md#bound-retention-and-release-resources Selection metadata is build-owned and loader caches keep their existing ownership; a suspended handoff retains only the current acquisition generation here.
+     */
+    export function resolveExecutionContextSteps(options: RunBuildOptions, dispatch?: "one-shot"): Generator<void | Promise<void>, {
+        compilerSelection: {
+            args: string[];
+            passthrough: string[];
+            compilerArgsCwd: string;
+            inspectionError: unknown;
+            inspectedArgs: string[];
+            observations: Map<string, string>;
+            project: ITtscParsedProjectConfig;
+            projectGuard: readonly string[];
+        };
+        cwd: string;
+        identities?: PluginContentIdentities.Store | undefined;
+        nativePlugins: ITtscLoadedNativePlugin[];
+        pluginLoad?: {
+            discoveryInputsComplete: boolean;
+            deferredHostInputs: string[];
+            descriptorReadsDeclared: boolean;
+            discoveryManifestProjections: Record<string, string>;
+            hostInputHashes: Record<string, string | null>;
+            hostInputRealpaths: Record<string, string | null>;
+            hostInputs: string[];
+            observationsComplete?: false;
+            workspaceReplayRequired?: true;
+            workspaceInputs?: ReturnType<typeof import("../../../internal/pluginSource").PluginBuildEnvironmentWitness.watchInputs>;
+            identities?: PluginContentIdentities.Store;
+            nativePlugins: ITtscLoadedNativePlugin[];
+            workspace?: {
+                plugins: Omit<ITtscLoadedNativePlugin, "binary">[];
+                link(sources: readonly string[]): string;
+                environment(): ReturnType<typeof import("../../../internal/pluginSource").PluginBuildEnvironmentWitness.watchInputs> | undefined;
+            };
+            compilerTarget?: import("../../../internal/pluginSource").CompilerTarget.Line;
+            pluginSources: Record<string, string>;
+            project: ITtscParsedProjectConfig;
+        } | undefined;
+        pluginConfigDir: string | undefined;
+        sharedCheck?: SharedCheck | null | undefined;
+        pluginSetupFailure: TtscBuildResult | undefined;
+        project: ITtscParsedProjectConfig;
+        projectNoEmit: boolean;
+        projectRoot: string;
+        rewriteRelativeImportExtensionsForEmit: boolean;
+        tsgo: {
+            binary: string;
+            packageJson: string;
+            packageRoot: string;
+            version: string;
+            gitHead?: undefined;
+            platformPackageJson?: undefined;
+        } | {
+            binary: string;
+            gitHead: string | undefined;
+            packageJson: string;
+            packageRoot: string;
+            platformPackageJson: string;
+            version: string;
+        };
+        tsconfig: string;
+    }, void>;
+    export {};
+}

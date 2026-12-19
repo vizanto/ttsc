@@ -1,0 +1,1 @@
+{"version":3,"file":"validatePluginSource.js","sources":["../../../../src/plugin/internal/load/validatePluginSource.ts"],"names":[],"mappings":";;;AAEA;;;;;;;;;;;GAWG;AACH,8BAAqC,MAAmB;IACtD,IAAI,OAAO,MAAM,CAAC,MAAM,KAAK,QAAQ,IAAI,MAAM,CAAC,MAAM,CAAC,MAAM,KAAK,CAAC,EAAE,CAAC;QACpE,MAAM,IAAI,KAAK,CAAC,kCAAkC,CAAC,CAAC;IACtD,CAAC;AACH,CAAC"}

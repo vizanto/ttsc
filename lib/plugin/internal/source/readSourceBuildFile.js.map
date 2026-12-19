@@ -1,0 +1,1 @@
+{"version":3,"file":"readSourceBuildFile.js","sources":["../../../../src/plugin/internal/source/readSourceBuildFile.ts"],"names":[],"mappings":";;;AAAA,4FAAyF;AAEzF;;;;;;;;;;;;GAYG;AACH,6BAAoC,QAAyB;IAC3D,MAAM,KAAK,GAAG,qCAAiB,CAAC,uBAAuB,CAAC,QAAQ,CAAC,CAAC;IAClE,IAAI,KAAK,KAAK,SAAS;QACrB,MAAM,IAAI,KAAK,CACb,mDAAmD,QAAQ,EAAE,CAC9D,CAAC;IACJ,OAAO,KAAK,CAAC;AACf,CAAC"}

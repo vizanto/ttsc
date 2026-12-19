@@ -1,0 +1,1 @@
+{"version":3,"file":"isContendedCandidateRename.js","sources":["../../src/internal/isContendedCandidateRename.ts"],"names":[],"mappings":";;;AAAA;;;;;;;;;;;;;;;;;;;;;;;;;GAyBG;AACH,oCAA2C,KAAc;IACvD,MAAM,IAAI,GAAI,KAA+B,CAAC,IAAI,CAAC;IACnD,OAAO,CACL,IAAI,KAAK,QAAQ;QACjB,IAAI,KAAK,WAAW;QACpB,IAAI,KAAK,QAAQ;QACjB,IAAI,KAAK,OAAO,CACjB,CAAC;AACJ,CAAC"}
