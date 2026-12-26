@@ -6,9 +6,19 @@ import (
   "path/filepath"
   "slices"
   "sync"
+  "unsafe"
 
   shimtspath "github.com/microsoft/typescript-go/shim/tspath"
   "github.com/microsoft/typescript-go/shim/vfs"
+)
+
+var (
+  observedTrue            = true
+  observedFalse           = false
+  observedStatMissing     = "missing"
+  observedStatDirectory   = "directory"
+  observedStatFile        = "file"
+  observedRealpathMissing = &TransformInputRealpathObservation{OK: false}
 )
 
 var observedDirectoryDigest = func() string {
@@ -170,6 +180,7 @@ type inputObservationFS struct {
   observations         map[string]observedInput
   observationOrder     []string
   observationSpellings map[string]string
+  realpathMemo         map[string]*TransformInputRealpathObservation
 }
 
 func newInputObservationFS(inner vfs.FS) *inputObservationFS {
@@ -178,6 +189,7 @@ func newInputObservationFS(inner vfs.FS) *inputObservationFS {
     caseSensitivity:      vfs.CaseSensitivityOf(inner),
     observations:         map[string]observedInput{},
     observationSpellings: map[string]string{},
+    realpathMemo:         map[string]*TransformInputRealpathObservation{},
   }
 }
 
@@ -199,7 +211,9 @@ func (fs *inputObservationFS) ReadFile(file shimtspath.RootedFilePath) (string, 
   contents, ok := fs.FS.ReadFile(file)
   path := shimtspath.RootedPath(file)
   if ok {
-    digest := sha256.Sum256([]byte(contents))
+    // Hash directly over the immutable string backing storage to avoid copying
+    // multi-megabyte source files into temporary heap slices on every ReadFile.
+    digest := sha256.Sum256(unsafe.Slice(unsafe.StringData(contents), len(contents)))
     hash := hex.EncodeToString(digest[:])
     fs.observe(path, observedInput{
       proof: TransformInputObservation{
@@ -243,24 +257,21 @@ func (fs *inputObservationFS) GetAccessibleEntries(directory shimtspath.RootedDi
 
 func (fs *inputObservationFS) Stat(path shimtspath.RootedPath) vfs.FileInfo {
   info := fs.FS.Stat(path)
-  kind := "missing"
   if info == nil {
     fs.observe(path, observedInput{
-      proof: TransformInputObservation{Stat: &kind},
+      proof: TransformInputObservation{Stat: &observedStatMissing},
     })
   } else if info.IsDir() {
-    kind = "directory"
     fs.observe(path, observedInput{
       proof: TransformInputObservation{
-        Stat:     &kind,
+        Stat:     &observedStatDirectory,
         Realpath: fs.currentRealpath(path),
       },
     })
   } else {
-    kind = "file"
     fs.observe(path, observedInput{
       proof: TransformInputObservation{
-        Stat:     &kind,
+        Stat:     &observedStatFile,
         Realpath: fs.currentRealpath(path),
       },
     })
@@ -271,18 +282,39 @@ func (fs *inputObservationFS) Stat(path shimtspath.RootedPath) vfs.FileInfo {
 func (fs *inputObservationFS) Realpath(path shimtspath.RootedPath) shimtspath.RootedPath {
   realpath := fs.FS.Realpath(path)
   fs.observe(path, observedInput{
-    proof: TransformInputObservation{Realpath: realpathObservation(string(realpath))},
+    proof: TransformInputObservation{Realpath: fs.memoizedRealpathObservation(string(realpath))},
   })
   return realpath
 }
 
 func (fs *inputObservationFS) currentRealpath(path shimtspath.RootedPath) *TransformInputRealpathObservation {
-  return realpathObservation(string(fs.FS.Realpath(path)))
+  return fs.memoizedRealpathObservation(string(fs.FS.Realpath(path)))
+}
+
+func (fs *inputObservationFS) memoizedRealpathObservation(realpath string) *TransformInputRealpathObservation {
+  if realpath == "" {
+    return observedRealpathMissing
+  }
+  fs.mu.Lock()
+  if cached, ok := fs.realpathMemo[realpath]; ok {
+    fs.mu.Unlock()
+    return cached
+  }
+  fs.mu.Unlock()
+  obs := realpathObservation(realpath)
+  fs.mu.Lock()
+  if cached, ok := fs.realpathMemo[realpath]; ok {
+    fs.mu.Unlock()
+    return cached
+  }
+  fs.realpathMemo[realpath] = obs
+  fs.mu.Unlock()
+  return obs
 }
 
 func realpathObservation(realpath string) *TransformInputRealpathObservation {
   if realpath == "" {
-    return &TransformInputRealpathObservation{OK: false}
+    return observedRealpathMissing
   }
   return &TransformInputRealpathObservation{
     OK:   true,
@@ -291,7 +323,10 @@ func realpathObservation(realpath string) *TransformInputRealpathObservation {
 }
 
 func boolPointer(value bool) *bool {
-  return &value
+  if value {
+    return &observedTrue
+  }
+  return &observedFalse
 }
 
 // readPaths snapshots the lexical reads already made through this observer.
