@@ -8,6 +8,7 @@ import (
   "sync"
   "unsafe"
 
+  shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
   shimtspath "github.com/microsoft/typescript-go/shim/tspath"
   "github.com/microsoft/typescript-go/shim/vfs"
 )
@@ -229,6 +230,31 @@ func (fs *inputObservationFS) ReadFile(file shimtspath.RootedFilePath) (string, 
     })
   }
   return contents, ok
+}
+
+func (fs *inputObservationFS) MatchFileText(file shimtspath.RootedFilePath, expected string, expectedSHA256 func() string) (bool, bool) {
+  matched, handled := shimcompiler.MatchFileText(fs.FS, file, expected, expectedSHA256)
+  if !handled {
+    return false, false
+  }
+  if matched {
+    path := shimtspath.RootedPath(file)
+    var hash string
+    if expectedSHA256 != nil {
+      hash = expectedSHA256()
+    } else {
+      digest := sha256.Sum256(unsafe.Slice(unsafe.StringData(expected), len(expected)))
+      hash = hex.EncodeToString(digest[:])
+    }
+    fs.observe(path, observedInput{
+      proof: TransformInputObservation{
+        ReadFile: &TransformInputReadObservation{OK: true, Hash: hash},
+        Realpath: fs.currentRealpath(path),
+      },
+    })
+    return true, true
+  }
+  return false, true
 }
 
 func (fs *inputObservationFS) DirectoryExists(directory shimtspath.RootedDirectoryPath) bool {

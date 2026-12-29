@@ -642,6 +642,30 @@ type CheckingProgramPlugin interface {
   CheckProgram(*Program, PluginContext) error
 }
 
+// NonMutatingProgramPlugin is an optional interface a ProgramPlugin may
+// implement to declare whether ApplyProgram mutates the Program's parsed ASTs
+// in place. Returning false from MutatesASTs allows the driver to share parsed
+// *ast.SourceFile trees across Programs and Sessions (via
+// LoadProgramOptions.ParsedFiles, LendFrom, and incremental Session reuse)
+// even when the plugin is active and after ApplyProgram runs. Plugins that do
+// not implement this interface, or whose MutatesASTs returns true, are treated
+// conservatively as AST-mutating.
+//
+// @evidence contracts/common.md#principled-implementation Explicit opt-in lets read-only analysis, lint and fact-extraction ProgramPlugins share immutable parsed ASTs while preserving the conservative mutating default for every other plugin.
+// @evidence contracts/common.md#clear-and-simple-design One optional predicate method beside ApplyProgram governs AST-sharing eligibility without changing plugin registration or execution order.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Sharing eligibility is determined solely by the plugin's declared interface contract, never by package or plugin name.
+// @evidence contracts/common.md#meaningful-documentation Native prose states the opt-in semantics, conservative default and AST-sharing scope.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Interface declaration performs no native operation.
+// @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Interface declaration retains no resource.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Interface declaration chooses no algorithm.
+// @evidenceExclude contracts/performance.md#reuse-equivalent-work Interface declaration coordinates no work directly.
+type NonMutatingProgramPlugin interface {
+  ProgramPlugin
+
+  // MutatesASTs reports whether ApplyProgram mutates parsed ASTs in place.
+  MutatesASTs() bool
+}
+
 // linkedDiagnosticPlugin reads the same Program as the compiler's full check.
 // The launcher can link a check implementation into an executable transform
 // host without changing the host's command or invoking a mutation hook.
@@ -1230,8 +1254,21 @@ func (state *linkedPluginState) diagnostics(prog *Program) []Diagnostic {
   return diagnostics
 }
 
-// hasMutatingCheckPlugins reports a ProgramPlugin without CheckProgram, whose
-// analysis outcome can only be had by mutating the Program.
+// pluginMutatesASTs reports whether plugin is a ProgramPlugin that may mutate
+// parsed ASTs in place. Only an explicit NonMutatingProgramPlugin returning
+// MutatesASTs() == false opts out; every other ProgramPlugin stays conservative.
+func pluginMutatesASTs(plugin any) bool {
+  if _, ok := plugin.(ProgramPlugin); !ok {
+    return false
+  }
+  if opt, ok := plugin.(NonMutatingProgramPlugin); ok && !opt.MutatesASTs() {
+    return false
+  }
+  return true
+}
+
+// hasMutatingCheckPlugins reports a mutating ProgramPlugin without
+// CheckProgram, whose analysis outcome can only be had by mutating the Program.
 func (state linkedPluginState) hasMutatingCheckPlugins() bool {
   for index := range state.entries {
     if !state.projectWide(index) {
@@ -1244,7 +1281,7 @@ func (state linkedPluginState) hasMutatingCheckPlugins() bool {
     if _, ok := plugin.(CheckingProgramPlugin); ok {
       continue
     }
-    if _, ok := plugin.(ProgramPlugin); ok {
+    if pluginMutatesASTs(plugin) {
       return true
     }
   }
@@ -1252,8 +1289,9 @@ func (state linkedPluginState) hasMutatingCheckPlugins() bool {
 }
 
 // keepsASTs reports that no linked plugin can change a loaded Program's ASTs
-// in place: none is a ProgramPlugin, so neither a check nor an apply mutates.
-// Only such a Program may share its parsed files with another project's.
+// in place: none is a mutating ProgramPlugin, so neither a check nor an apply
+// mutates. Only such a Program may share its parsed files with another
+// project's.
 func (state linkedPluginState) keepsASTs() bool {
   return !state.hasProgramPlugins()
 }
@@ -1267,7 +1305,7 @@ func (state linkedPluginState) hasProgramPlugins() bool {
     if !ok {
       continue
     }
-    if _, ok := plugin.(ProgramPlugin); ok {
+    if pluginMutatesASTs(plugin) {
       return true
     }
   }
@@ -1292,7 +1330,7 @@ func (state linkedPluginState) emitTransforms(program *Program, host []PluginTra
   // An incomplete plan must not run a factory twice or publish its inputs.
   var files []*shimast.SourceFile
   if plan := state.transformScopes; plan != nil && plan.Default != nil && !plan.inactive && !program.TSProgram.Options().NoEmit.IsTrue() {
-    files = shimcompiler.SourceFilesToEmit(&pluginEmitHost{program: program.TSProgram, checker: program.Checker})
+    files = shimcompiler.SourceFilesToEmit(&pluginEmitHost{program: program.TSProgram, checker: program.EnsureChecker()})
     if err := plan.validateCoverage(program, owners, files); err != nil {
       return linkedEmitTransforms{}, err
     }

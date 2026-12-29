@@ -71,6 +71,8 @@ func FileAffectsGlobalScope(p0 *tscast.SourceFile) bool {
 
 type FileIncludeReason = tsccompiler.FileIncludeReason
 
+type FileTextMatcher = tsccompiler.FileTextMatcher
+
 func FilterNoEmitSemanticDiagnostics(p0 []*tscast.Diagnostic, p1 *tsccore.CompilerOptions) []*tscast.Diagnostic {
   return tsccompiler.FilterNoEmitSemanticDiagnostics(p0, p1)
 }
@@ -112,6 +114,14 @@ func LendParsedFiles(p0 *tsccompiler.Program, p1 tsccompiler.CompilerHost) (tscc
 }
 
 type LibFile = tsccompiler.LibFile
+
+func MatchFileText(p0 tscvfs.FS, p1 tsctspath.RootedFilePath, p2 string, p3 func() string) (bool, bool) {
+  return tsccompiler.MatchFileText(p0, p1, p2, p3)
+}
+
+func MatchOSFileText(p0 string, p1 string) (bool, bool) {
+  return tsccompiler.MatchOSFileText(p0, p1)
+}
 
 // NewCachedFSCompilerHost holds the bridge function: its signature uses a type no bridge
 // exposes (github.com/microsoft/TypeScript/tsc/internal/diagnostics.Message).
@@ -199,6 +209,10 @@ func ReplayAutomaticTypeDirectiveDiscovery(p0 *tsccompiler.Program, p1 tscvfs.FS
 
 func ReplayProgramResolutions(p0 []tsccompiler.ProgramResolutionTask, p1 tscvfs.FS) bool {
   return tsccompiler.ReplayProgramResolutions(p0, p1)
+}
+
+func ResetCheckerPool(p0 *tsccompiler.Program) {
+  tsccompiler.ResetCheckerPool(p0)
 }
 
 // ResolveModuleName holds the bridge function: its signature uses a type no bridge

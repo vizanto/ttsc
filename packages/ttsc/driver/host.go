@@ -32,7 +32,21 @@ import (
 // @evidence contracts/performance.md#efficient-algorithms Construction allocates an empty metadata-cache wrapper and, in embedded builds, a library wrapper around the shared OS backend; it performs no source scan or metadata population. Later lookups and cache growth belong to the returned stack's use.
 // @evidenceExclude contracts/performance.md#reuse-equivalent-work Each call builds a fresh wrapper stack; callers that want one shared stack hold the returned value.
 func DefaultFS() vfs.FS {
-  return bundled.WrapFS(cachedvfs.From(osvfs.FS()))
+  return defaultFS{FS: bundled.WrapFS(cachedvfs.From(osvfs.FS()))}
+}
+
+// defaultFS pairs the default bundled+cached+OS VFS stack with zero-allocation
+// text verification for parse-cache hits.
+type defaultFS struct {
+  vfs.FS
+}
+
+func (d defaultFS) MatchFileText(path shimtspath.RootedFilePath, expected string, _ func() string) (bool, bool) {
+  if bundled.IsBundled(string(path)) {
+    text, ok := d.FS.ReadFile(path)
+    return ok && text == expected, true
+  }
+  return shimcompiler.MatchOSFileText(string(path), expected)
 }
 
 // DefaultHost returns a CompilerHost over fs that can find tsgo's bundled

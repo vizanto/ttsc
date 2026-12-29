@@ -347,7 +347,7 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
   // Snapshot ownership before any transformer runs, including transforms that
   // mutate their input in place or reuse a member from another source file.
   members := newOriginalMemberIndex(p.TSProgram.SourceFiles())
-  host := &pluginEmitHost{program: p.TSProgram, checker: p.Checker, originalMembers: members}
+  host := &pluginEmitHost{program: p.TSProgram, checker: p.EnsureChecker(), originalMembers: members}
 
   // noEmitOnError applies to the whole build. The JS lane runs before the
   // declaration lane, so defer callbacks until both have succeeded. Outside

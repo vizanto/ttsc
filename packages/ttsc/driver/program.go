@@ -9,6 +9,7 @@ import (
   "path/filepath"
   "slices"
   "strings"
+  "sync"
 
   "github.com/microsoft/typescript-go/shim/ast"
   shimchecker "github.com/microsoft/typescript-go/shim/checker"
@@ -301,6 +302,52 @@ func CountErrors(diagnostics []Diagnostic) int {
   return n
 }
 
+// ParsedFileCache aliases shim/compiler.ParsedFileCache so resident hosts can
+// share immutable parsed *ast.SourceFile trees across Programs and Sessions
+// without importing the compiler shim package directly.
+//
+// @evidence contracts/common.md#principled-implementation A Go type alias preserves exact identity with shim/compiler.ParsedFileCache so hosts using either package interoperate seamlessly.
+// @evidence contracts/common.md#clear-and-simple-design One alias keeps driver consumers shim-agnostic.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts No wrapper type or second cache implementation is introduced.
+// @evidence contracts/common.md#meaningful-documentation Native prose states the alias and sharing purpose.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Type alias performs no native operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Type alias chooses no algorithm.
+// @evidenceExclude contracts/performance.md#reuse-equivalent-work Underlying cache owns sharing.
+// @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Underlying cache owns retention.
+type ParsedFileCache = shimcompiler.ParsedFileCache
+
+var defaultSessionParsedFiles = shimcompiler.NewParsedFileCache()
+
+// NewParsedFileCache returns a fresh empty ParsedFileCache for sharing
+// immutable parsed ASTs across Programs and Sessions.
+//
+// @evidence contracts/common.md#principled-implementation Delegates directly to shim/compiler.NewParsedFileCache.
+// @evidence contracts/common.md#clear-and-simple-design One forwarding constructor keeps driver callers shim-agnostic.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts No files are preloaded.
+// @evidence contracts/common.md#meaningful-documentation Native prose states the returned empty cache.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Performs no native operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Allocates one empty cache.
+// @evidenceExclude contracts/performance.md#reuse-equivalent-work Coordinates no shared work at construction.
+// @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Caller owns the returned cache.
+func NewParsedFileCache() *ParsedFileCache {
+  return shimcompiler.NewParsedFileCache()
+}
+
+// DefaultParsedFileCache returns the process-wide ParsedFileCache used by
+// NewSession when LoadProgramOptions.ParsedFiles is nil.
+//
+// @evidence contracts/common.md#principled-implementation Exposes the shared session parse cache so callers that also call LoadProgram can share immutable ASTs with Sessions.
+// @evidence contracts/common.md#clear-and-simple-design One process-wide singleton initialized at package load.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Sharing remains gated by keepsASTs and verified against current file text.
+// @evidence contracts/common.md#meaningful-documentation Native prose names the default cache's scope.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Performs no native operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Returns one stored pointer.
+// @evidence contracts/performance.md#reuse-equivalent-work Allows multiple Sessions and Programs in one process to reuse parsed ASTs automatically.
+// @evidence contracts/performance.md#bound-retention-and-release-resources Non-bundled entries are weakly referenced and reclaimed by GC when no Program retains them.
+func DefaultParsedFileCache() *ParsedFileCache {
+  return defaultSessionParsedFiles
+}
+
 // Program groups one compiler instance, its borrowed checker and the filesystem
 // and configuration that produced it. Call Close when the checker lease is no
 // longer needed; callers must not release Checker independently.
@@ -320,12 +367,17 @@ type Program struct {
   // ParsedConfig retains the resolved project and compiler options.
   ParsedConfig *tsoptions.ParsedCommandLine
 
-  // Checker is borrowed under the lease released by Close.
+  // Checker is borrowed under the lease released by Close or ReleaseChecker.
   Checker        *shimchecker.Checker
   checkerRelease func()
+  checkerMu      sync.Mutex
   // pooled records that loadProgram left TypeScript-Go's checker pool unpinned
   // for a one-shot no-emit batch check.
   pooled bool
+
+  // parsedFiles remembers the shared parse cache passed at load time so
+  // incremental Session.Apply updates continue sharing unchanged ASTs.
+  parsedFiles *shimcompiler.ParsedFileCache
 
   // Host is the compiler host for this generation.
   Host shimcompiler.CompilerHost
@@ -504,9 +556,9 @@ func (p *Program) lends() bool {
 
 // astsClean reports whether every AST p parsed still holds what the compiler
 // parsed. Source projections write to separate trees. Other programs can
-// lend only before a ProgramPlugin runs and without mutating checks.
+// lend only before a mutating ProgramPlugin runs and without mutating checks.
 func (p *Program) astsClean() bool {
-  return p.sourceInputs != nil || !p.plugins.hasMutatingCheckPlugins() && (!p.pluginsApplied || !p.plugins.hasProgramPlugins())
+  return p.sourceInputs != nil || !p.plugins.hasMutatingCheckPlugins() && (!p.pluginsApplied || p.plugins.keepsASTs())
 }
 
 // CanLend reports whether a later load given p as LoadProgramOptions.LendFrom
@@ -561,15 +613,105 @@ func (p *Program) ReleaseContentMappers() error {
 // @evidence contracts/performance.md#efficient-algorithms Release bookkeeping is fixed work; a dirty snapshot additionally serializes and writes its complete captured text, paths and predicates, with temporary encoded bytes proportional to that population.
 // @evidence contracts/performance.md#reuse-equivalent-work Detaching publication ownership prevents repeated Close from overwriting a later stage; a clean snapshot avoids repeated serialization. This does not establish output-cache freshness.
 // @evidence contracts/performance.md#bound-retention-and-release-resources Program owns the checker lease, project hosts and one snapshot publication owner; Close detaches them once. The FS stack and caller aliases can still retain captured text and predicate maps until released; invocation storage cleanup belongs to the coordinator, and publication failure can leave staging for that cleanup.
+// ReleaseChecker drops the borrowed Checker lease and resets TSProgram's
+// checker pool to a fresh, uninitialized lazy pool so the Go GC can reclaim
+// the Checker heap while keeping parsed files, resolutions, and config intact.
+// Callers must not use a previously obtained Checker concurrently or after
+// ReleaseChecker. Subsequent EnsureChecker calls (or Session.Program /
+// Session.Checker / Program.Diagnostics) lazily reconstruct and acquire a
+// fresh Checker transparently.
+//
+// @evidence contracts/common.md#principled-implementation Releases the lease, clears Checker and resets TSProgram's built-in lazy checker pool via shimcompiler.ResetCheckerPool so every live checker reference is dropped while parsed ASTs and config stay intact.
+// @evidence contracts/common.md#clear-and-simple-design Mutex-guarded idempotent teardown pairs cleanly with EnsureChecker.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Uses upstream initCheckerPool reset rather than mutating checker internals or abandoning global diagnostics.
+// @evidence contracts/common.md#meaningful-documentation Native prose states what is released, what survives and the lazy re-acquisition guarantee.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation In-memory pointer release performs no native operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Constant mutex-guarded pointer cleanup.
+// @evidence contracts/performance.md#reuse-equivalent-work Parsed ASTs, module resolutions and config survive across idle checker reclamation.
+// @evidence contracts/performance.md#bound-retention-and-release-resources Drops all Program-held Checker references (including any prior incremental generation's checker pool) so idle resident sessions release checker heap back to the Go runtime.
+func (p *Program) ReleaseChecker() {
+  if p == nil {
+    return
+  }
+  p.checkerMu.Lock()
+  defer p.checkerMu.Unlock()
+  if p.checkerRelease != nil {
+    p.checkerRelease()
+    p.checkerRelease = nil
+  }
+  p.Checker = nil
+  if p.TSProgram != nil {
+    shimcompiler.ResetCheckerPool(p.TSProgram)
+  }
+  if p.incremental != nil {
+    if prev := p.incremental.GetProgram(); prev != nil && prev != p.TSProgram {
+      shimcompiler.ResetCheckerPool(prev)
+    }
+  }
+}
+
+// EnsureChecker returns the Program's live TypeChecker, lazily acquiring a
+// fresh one from TSProgram if ReleaseChecker previously dropped it. Returns
+// nil if p or p.TSProgram is nil.
+//
+// @evidence contracts/common.md#principled-implementation Re-acquires the checker lease through TSProgram.GetTypeChecker on the reset lazy pool, restoring full type-checking and global diagnostics transparently.
+// @evidence contracts/common.md#clear-and-simple-design Mutex-guarded lazy initialization returns the existing Checker immediately when live.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Reconstructs the genuine upstream TypeChecker without cached fake types.
+// @evidence contracts/common.md#meaningful-documentation Native prose states lazy acquisition and nil handling.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Performs no native filesystem or process operation.
+// @evidence contracts/performance.md#efficient-algorithms Fast path is one mutex lock and nil check when the checker is already live; cold path constructs a fresh checker from retained parsed ASTs.
+// @evidence contracts/performance.md#reuse-equivalent-work Reuses the retained TSProgram's parsed and bound ASTs without re-reading or re-parsing source files.
+// @evidence contracts/performance.md#bound-retention-and-release-resources Transfers checker lease ownership to Program until ReleaseChecker or Close.
+func (p *Program) EnsureChecker() *shimchecker.Checker {
+  if p == nil {
+    return nil
+  }
+  p.checkerMu.Lock()
+  defer p.checkerMu.Unlock()
+  if p.Checker != nil {
+    return p.Checker
+  }
+  if p.TSProgram == nil {
+    return nil
+  }
+  checker, release := p.TSProgram.GetTypeChecker(context.Background())
+  p.Checker = checker
+  p.checkerRelease = release
+  return checker
+}
+
+// HasChecker reports whether p currently holds a live borrowed TypeChecker
+// without triggering lazy reconstruction.
+//
+// @evidence contracts/common.md#principled-implementation Reads the guarded Checker pointer without side effects.
+// @evidence contracts/common.md#clear-and-simple-design One side-effect-free predicate beside ReleaseChecker and EnsureChecker.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Reports actual pointer state without waking the checker pool.
+// @evidence contracts/common.md#meaningful-documentation Native prose states that querying does not construct a checker.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Performs no native operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Constant mutex-guarded nil check.
+// @evidenceExclude contracts/performance.md#reuse-equivalent-work Coordinates no work.
+// @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Acquires and retains nothing.
+func (p *Program) HasChecker() bool {
+  if p == nil {
+    return false
+  }
+  p.checkerMu.Lock()
+  defer p.checkerMu.Unlock()
+  return p.Checker != nil
+}
+
 func (p *Program) Close() error {
   p.incremental = nil
   p.wholeDiagnostics, p.wholeDiagnosticsOf = nil, nil
   p.InvalidateLinkedDiagnostics()
   p.plugins.checkState = nil
+  p.checkerMu.Lock()
   if p.checkerRelease != nil {
     p.checkerRelease()
     p.checkerRelease = nil
   }
+  p.Checker = nil
+  p.checkerMu.Unlock()
   hosts := p.hosts
   p.hosts = nil
   snapshotError := p.PublishCompilationSnapshot()
@@ -1012,6 +1154,7 @@ func loadProgram(cwd, tsconfigPath string, options LoadProgramOptions, allowBatc
     Checker:                checker,
     checkerRelease:         done,
     pooled:                 pooled,
+    parsedFiles:            options.ParsedFiles,
     Host:                   host,
     hosts:                  hosts,
     mapperDependencies:     mapperDependencies,
@@ -1148,6 +1291,13 @@ func (fs sourcePreambleFS) ReadFile(filePath tspath.RootedFilePath) (string, boo
     return contents, ok
   }
   return ApplySourcePreambleToFile(string(filePath), contents, fs.preamble), true
+}
+
+func (fs sourcePreambleFS) MatchFileText(filePath tspath.RootedFilePath, expected string, expectedSHA256 func() string) (bool, bool) {
+  if fs.preamble != "" && isSourcePreambleTarget(string(filePath)) {
+    return false, false
+  }
+  return shimcompiler.MatchFileText(fs.FS, filePath, expected, expectedSHA256)
 }
 
 // isSourcePreambleTarget reports whether the preamble should be injected into
@@ -1301,8 +1451,12 @@ func (p *Program) ApplyLinkedPlugins() error {
     return p.pluginsApplyErr
   }
   if p.sourceInputs != nil {
+    p.EnsureChecker()
     p.pluginsApplyErr = p.projectSources()
   } else {
+    if len(p.plugins.entries) != 0 {
+      p.EnsureChecker()
+    }
     p.pluginsApplyErr = p.plugins.apply(p)
   }
   return p.pluginsApplyErr
@@ -1328,6 +1482,9 @@ func (p *Program) ApplyLinkedPlugins() error {
 func (p *Program) CheckLinkedPlugins() error {
   if p == nil || p.linkedAnalysisActive {
     return nil
+  }
+  if len(p.plugins.entries) != 0 {
+    p.EnsureChecker()
   }
   defer p.beginLinkedAnalysis()()
   return p.plugins.check(p)
@@ -1610,6 +1767,7 @@ func (p *Program) diagnostics(files []*ast.SourceFile) []Diagnostic {
   if p == nil || p.TSProgram == nil {
     return []Diagnostic{{Message: "driver: nil program"}}
   }
+  p.EnsureChecker()
   // A linked ProgramPlugin that failed to apply is reported here, ahead of the
   // compiler's own findings, because every other consumer of this program is
   // then looking at a possibly partially transformed tree, not a successfully

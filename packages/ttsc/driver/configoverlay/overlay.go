@@ -7,6 +7,7 @@ import (
   "os"
   "path/filepath"
 
+  shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
   "github.com/microsoft/typescript-go/shim/tspath"
   "github.com/microsoft/typescript-go/shim/vfs"
 )
@@ -70,4 +71,11 @@ func (f overlayFS) ReadFile(path tspath.RootedFilePath) (string, bool) {
     return f.text, true
   }
   return f.FS.ReadFile(path)
+}
+
+func (f overlayFS) MatchFileText(path tspath.RootedFilePath, expected string, expectedSHA256 func() string) (bool, bool) {
+  if path == f.path {
+    return f.text == expected, true
+  }
+  return shimcompiler.MatchFileText(f.FS, path, expected, expectedSHA256)
 }

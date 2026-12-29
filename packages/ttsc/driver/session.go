@@ -3,8 +3,10 @@ package driver
 import (
   "context"
   "strings"
+  "sync"
 
   "github.com/microsoft/typescript-go/shim/ast"
+  shimchecker "github.com/microsoft/typescript-go/shim/checker"
   shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
   shimtspath "github.com/microsoft/typescript-go/shim/tspath"
   "github.com/samchon/ttsc/packages/ttsc/internal/e2etrace"
@@ -37,6 +39,7 @@ import (
 // @evidenceExclude contracts/performance.md#reuse-equivalent-work The representation does not independently decide whether an edit can reuse a Program.
 // @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Resource acquisition and lease release belong to the session's constructor, Apply and Close operations.
 type Session struct {
+  mu      sync.Mutex
   cwd     string
   overlay *OverlayFS
   prog    *Program
@@ -58,6 +61,9 @@ type Session struct {
 func NewSession(cwd, tsconfig string, options LoadProgramOptions) (*Session, []Diagnostic, error) {
   overlay := NewOverlayFS(DefaultFS())
   options.FS = overlay
+  if options.ParsedFiles == nil {
+    options.ParsedFiles = DefaultParsedFileCache()
+  }
   prog, diags, err := loadProgram(cwd, tsconfig, options, false)
   if err != nil {
     return nil, diags, err
@@ -114,6 +120,8 @@ func NewSessionFromProgram(cwd string, overlay *OverlayFS, prog *Program) *Sessi
 // @evidence contracts/performance.md#reuse-equivalent-work Under the caller's existing-member/single-change contract, native parse options, import/reference/augmentation/ambient-name compatibility and package-redirect checks determine data reuse. Every successful result other than an unchanged save is a new Program generation; transformed mutable AST reuse is not supported by this type-check session contract.
 // @evidence contracts/performance.md#bound-retention-and-release-resources A returned replacement releases the old checker lease before acquiring/installing the new checker and host. Current native data and uncapped overlay text remain session-owned, with earlier generation data possibly shared or retained by other aliases; lease replacement does not bound bytes or reclaim all old state. Close and caller ownership govern later release.
 func (s *Session) Apply(absPath, content string) bool {
+  s.mu.Lock()
+  defer s.mu.Unlock()
   s.overlay.Set(absPath, content)
   name := absPath
   // The raw lookup runs no linked hook: Program.SourceFile would dispatch a
@@ -132,18 +140,27 @@ func (s *Session) Apply(absPath, content string) bool {
   // The new host keeps the Program's content mappers, so a mapped file is
   // still transformed by the processes the first generation started.
   newHost := projectHost(s.prog.hosts, s.cwd, s.prog.FS)
+  // Wire the shared ParsedFiles cache so unchanged .ts/.d.ts files (including
+  // newly imported files during reconstruction) are shared across sessions
+  // whenever no mutating ProgramPlugin is active.
+  updateHost := newHost
+  if s.prog.parsedFiles != nil && s.prog.plugins.keepsASTs() {
+    updateHost = shimcompiler.ShareParsedFiles(s.prog.parsedFiles, updateHost)
+  }
   // An edit that moves imports reconstructs the Program; it takes every file
   // this generation parsed that still reads the same, as tsc's watch does,
   // rather than parsing the whole Program again. The second result is the
   // changed file as parsed, returned so a host with a parse cache can release
   // it; lending owns no cache to release.
-  updateHost, endLending := s.prog.lend(newHost)
+  updateHost, endLending := s.prog.lend(updateHost)
   newProg, _, reused := shimcompiler.UpdateProgram(s.prog.TSProgram, changed, updateHost)
   endLending()
   if newProg != nil {
     e2etrace.Program("program-construction", "driver-update", "constructor-returned", reused, newProg)
+    s.prog.checkerMu.Lock()
     if s.prog.checkerRelease != nil {
       s.prog.checkerRelease()
+      s.prog.checkerRelease = nil
     }
     checker, release := newProg.GetTypeChecker(context.Background())
     s.prog.TSProgram = newProg
@@ -152,6 +169,7 @@ func (s *Session) Apply(absPath, content string) bool {
     s.prog.InvalidateLinkedDiagnostics()
     s.prog.Checker = checker
     s.prog.checkerRelease = release
+    s.prog.checkerMu.Unlock()
     s.prog.Host = newHost
     s.prog.pluginsApplied = false
     s.prog.pluginsApplyErr = nil
@@ -174,6 +192,8 @@ func (s *Session) Apply(absPath, content string) bool {
 // @evidenceExclude contracts/performance.md#reuse-equivalent-work A membership query coordinates no shared computation.
 // @evidenceExclude contracts/performance.md#bound-retention-and-release-resources The query acquires and retains nothing.
 func (s *Session) Contains(absPath string) bool {
+  s.mu.Lock()
+  defer s.mu.Unlock()
   return s.sourceFile(absPath) != nil
 }
 
@@ -198,7 +218,96 @@ func (s *Session) sourceFile(absPath string) *ast.SourceFile {
 // @evidenceExclude contracts/performance.md#reuse-equivalent-work Retrieval does not establish whether resident compiler work remains valid.
 // @evidenceExclude contracts/performance.md#bound-retention-and-release-resources This borrowed handle accessor acquires or releases no owned resource.
 func (s *Session) Program() *Program {
+  s.mu.Lock()
+  defer s.mu.Unlock()
+  if s.prog != nil {
+    s.prog.EnsureChecker()
+  }
   return s.prog
+}
+
+// ReleaseChecker drops the resident Program's live TypeChecker lease and
+// resets TSProgram's checker pool so the Go GC can reclaim checker heap while
+// the Session stays idle. Parsed files, configuration, overlay buffers, and
+// module resolutions remain intact; the next EnsureChecker, Checker, Program,
+// or Apply call transparently re-acquires a live checker.
+//
+// @evidence contracts/common.md#principled-implementation Delegates under the session mutex to Program.ReleaseChecker, dropping both the facade lease and TSProgram's internal checker pool while preserving parsed ASTs and overlay state.
+// @evidence contracts/common.md#clear-and-simple-design One idempotent concurrency-safe method lets idle session pools reclaim checker memory without evicting parsed projects.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Resets the genuine upstream checker pool rather than leaving a hidden checker pinned in TSProgram.
+// @evidence contracts/common.md#meaningful-documentation Native prose states idle reclamation, retained state and transparent recovery.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Performs in-memory pointer release with no native operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Constant mutex-guarded cleanup.
+// @evidence contracts/performance.md#reuse-equivalent-work Parsed ASTs and resolutions stay resident so re-checking after idle skips disk reads and parsing.
+// @evidence contracts/performance.md#bound-retention-and-release-resources Reclaims live checker semantic caches for idle sessions while retaining only compact parsed files and overlay state.
+func (s *Session) ReleaseChecker() {
+  if s == nil {
+    return
+  }
+  s.mu.Lock()
+  defer s.mu.Unlock()
+  if s.prog != nil {
+    s.prog.ReleaseChecker()
+  }
+}
+
+// EnsureChecker guarantees the resident Program holds a live TypeChecker,
+// lazily reconstructing it from the retained TSProgram if ReleaseChecker
+// previously dropped it, and returns that Checker.
+//
+// @evidence contracts/common.md#principled-implementation Acquires a fresh checker from the retained TSProgram under the session mutex when none is live.
+// @evidence contracts/common.md#clear-and-simple-design Pairs symmetrically with ReleaseChecker and serves Program and Checker accessors.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Rebuilds the genuine upstream TypeChecker over the session's current parsed files.
+// @evidence contracts/common.md#meaningful-documentation Native prose states lazy reconstruction and return value.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Performs no native filesystem or process operation.
+// @evidence contracts/performance.md#efficient-algorithms Fast path is one mutex-guarded check when a checker is already live.
+// @evidence contracts/performance.md#reuse-equivalent-work Reuses retained parsed ASTs without reparsing.
+// @evidence contracts/performance.md#bound-retention-and-release-resources Acquired checker stays owned by the session until ReleaseChecker, Apply or Close.
+func (s *Session) EnsureChecker() *shimchecker.Checker {
+  if s == nil {
+    return nil
+  }
+  s.mu.Lock()
+  defer s.mu.Unlock()
+  if s.prog == nil {
+    return nil
+  }
+  return s.prog.EnsureChecker()
+}
+
+// Checker returns the resident Program's live TypeChecker, lazily acquiring
+// one if ReleaseChecker previously dropped it.
+//
+// @evidence contracts/common.md#principled-implementation Delegates directly to EnsureChecker so every checker read sees a live instance.
+// @evidence contracts/common.md#clear-and-simple-design Convenience accessor sharing one lazy-acquisition owner.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Never returns a stale or nil checker for an active session.
+// @evidence contracts/common.md#meaningful-documentation Native prose states transparent lazy acquisition.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Performs no native operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Direct delegation to EnsureChecker.
+// @evidenceExclude contracts/performance.md#reuse-equivalent-work Delegates to EnsureChecker.
+// @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Borrowed handle remains owned by Session.
+func (s *Session) Checker() *shimchecker.Checker {
+  return s.EnsureChecker()
+}
+
+// HasChecker reports whether the session currently retains a live TypeChecker
+// without triggering lazy reconstruction.
+//
+// @evidence contracts/common.md#principled-implementation Inspects live checker state under the session mutex without side effects.
+// @evidence contracts/common.md#clear-and-simple-design Side-effect-free predicate mirroring Program.HasChecker.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Reports true only while a live checker is held, never waking the pool.
+// @evidence contracts/common.md#meaningful-documentation Native prose states the non-waking inspection contract.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Performs no native operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Constant mutex-guarded check.
+// @evidenceExclude contracts/performance.md#reuse-equivalent-work Coordinates no work.
+// @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Acquires and retains nothing.
+func (s *Session) HasChecker() bool {
+  if s == nil {
+    return false
+  }
+  s.mu.Lock()
+  defer s.mu.Unlock()
+  return s.prog != nil && s.prog.HasChecker()
 }
 
 // SourceText returns the source text the resident program currently holds for
@@ -216,7 +325,10 @@ func (s *Session) Program() *Program {
 // @evidenceExclude contracts/performance.md#reuse-equivalent-work This accessor reads state already owned by the session and does not coordinate compilation requests.
 // @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Returning a string reference does not create a session-owned historical buffer or checker lease.
 func (s *Session) SourceText(absPath string) (string, bool) {
-  file := s.prog.SourceFile(absPath)
+  s.mu.Lock()
+  prog := s.prog
+  s.mu.Unlock()
+  file := prog.SourceFile(absPath)
   if file == nil {
     return "", false
   }
@@ -236,6 +348,11 @@ func (s *Session) SourceText(absPath string) (string, bool) {
 // @evidenceExclude contracts/performance.md#reuse-equivalent-work Lease release does not decide equivalence of compilation requests.
 // @evidence contracts/performance.md#bound-retention-and-release-resources Sequential repeated Close is safe through Program.Close's cleared lease-release callback. The Session still retains its Program, FS/cache and overlay; caller ownership and other aliases govern their later reclamation, with no cleared-buffer or full native-disposal promise from this method.
 func (s *Session) Close() error {
+  if s == nil {
+    return nil
+  }
+  s.mu.Lock()
+  defer s.mu.Unlock()
   if s.prog != nil {
     return s.prog.Close()
   }

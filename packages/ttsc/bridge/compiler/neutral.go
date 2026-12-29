@@ -2,26 +2,33 @@ package compiler
 
 import (
   "context"
+  "crypto/sha256"
+  "encoding/hex"
   "errors"
+  "io"
   "os"
   "path/filepath"
   "slices"
   "sort"
   "sync"
   "sync/atomic"
-  _ "unsafe"
+  "unsafe"
   "weak"
 
   innerast "github.com/microsoft/TypeScript/tsc/internal/ast"
+  innerbundled "github.com/microsoft/TypeScript/tsc/internal/bundled"
   innercompiler "github.com/microsoft/TypeScript/tsc/internal/compiler"
   "github.com/microsoft/TypeScript/tsc/internal/contentmapper"
   innercore "github.com/microsoft/TypeScript/tsc/internal/core"
   innerlocale "github.com/microsoft/TypeScript/tsc/internal/locale"
   innermodule "github.com/microsoft/TypeScript/tsc/internal/module"
+  innernativepath "github.com/microsoft/TypeScript/tsc/internal/nativepath"
   inneroutputpaths "github.com/microsoft/TypeScript/tsc/internal/outputpaths"
+  innerparser "github.com/microsoft/TypeScript/tsc/internal/parser"
   innertsoptions "github.com/microsoft/TypeScript/tsc/internal/tsoptions"
   innertspath "github.com/microsoft/TypeScript/tsc/internal/tspath"
   innervfs "github.com/microsoft/TypeScript/tsc/internal/vfs"
+  innerosvfs "github.com/microsoft/TypeScript/tsc/internal/vfs/osvfs"
 )
 
 // Version-neutral compiler operations.
@@ -221,10 +228,156 @@ type lendingHost struct {
   program atomic.Pointer[innercompiler.Program]
 }
 
+// FileTextMatcher is an optional interface a vfs.FS may implement to prove
+// whether ReadFile(path) currently equals expected without allocating a
+// throwaway Go string copy on parse-cache hits. expectedSHA256 computes the
+// lowercase hex SHA-256 of expected when an input-observing wrapper needs the
+// content digest, and is invoked only when the text matches.
+//
+// Return values:
+//   - (true, true):   file exists, matches expected, and any read observation
+//                     has been recorded identically to ReadFile.
+//   - (false, true):  file does not match expected (no string was allocated).
+//   - (false, false): matcher cannot verify without ReadFile; caller falls
+//                     back to ReadFile.
+//
+// @evidence contracts/common.md#principled-implementation Every cache hit is still proven against the file's current bytes rather than a timestamp or path guess, while eliminating throwaway heap string copies.
+// @evidence contracts/common.md#clear-and-simple-design One optional VFS capability lets every filesystem wrapper participate without breaking plain vfs.FS implementations.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts A file that cannot be verified without decoding falls back to ReadFile instead of assuming a match.
+// @evidence contracts/common.md#meaningful-documentation Native prose defines the three return states and observation contract.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Interface declaration performs no native operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Interface declaration chooses no algorithm.
+// @evidenceExclude contracts/performance.md#reuse-equivalent-work Interface declaration coordinates no work.
+// @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Interface declaration retains no state.
+type FileTextMatcher interface {
+  MatchFileText(path innertspath.RootedFilePath, expected string, expectedSHA256 func() string) (matched bool, handled bool)
+}
+
+var fileMatchBufPool = sync.Pool{
+  New: func() any {
+    buf := make([]byte, 32*1024)
+    return &buf
+  },
+}
+
+func bytesEqualString(b []byte, s string) bool {
+  if len(b) != len(s) {
+    return false
+  }
+  if len(b) == 0 {
+    return true
+  }
+  return unsafe.String(&b[0], len(b)) == s
+}
+
+func sha256HexString(text string) string {
+  digest := sha256.Sum256(unsafe.Slice(unsafe.StringData(text), len(text)))
+  return hex.EncodeToString(digest[:])
+}
+
+// MatchOSFileText compares the regular OS file at path against expected using
+// a pooled read buffer, avoiding a throwaway Go string allocation on hits.
+// UTF-8 BOM stripping matches osvfs.ReadFile; UTF-16 BOMs and non-regular
+// files return (false, false) so the caller falls back to ReadFile.
+//
+// @evidence contracts/common.md#principled-implementation Streaming byte comparison with UTF-8 BOM handling matches osvfs.ReadFile semantics bit-for-bit without allocating a new string copy.
+// @evidence contracts/common.md#clear-and-simple-design One pooled-buffer loop handles size precheck, BOM stripping and chunk comparison, deferring UTF-16 and errors to ReadFile.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Every byte of a matching file is compared against expected; mtime or size alone never authorizes a hit.
+// @evidence contracts/common.md#meaningful-documentation Native prose states BOM handling and fallback conditions.
+// @evidence contracts/portability.md#os-neutral-implementation filepath.FromSlash converts normalized compiler paths and nativepath.IsNetworkPath mirrors osvfs network-path rejection.
+// @evidence contracts/performance.md#efficient-algorithms Size mismatch exits after the first chunk; matching files stream in 32 KiB chunks using zero-allocation byte-to-string comparison.
+// @evidence contracts/performance.md#reuse-equivalent-work Scratch buffers are reused across concurrent callers via sync.Pool.
+// @evidence contracts/performance.md#bound-retention-and-release-resources File descriptors close on every return path and only fixed-size pooled scratch buffers are retained.
+func MatchOSFileText(path string, expected string) (matched bool, handled bool) {
+  if innernativepath.IsNetworkPath(path) {
+    return false, false
+  }
+  f, err := os.Open(filepath.FromSlash(path))
+  if err != nil {
+    return false, false
+  }
+  defer f.Close()
+  info, err := f.Stat()
+  if err != nil || !info.Mode().IsRegular() {
+    return false, false
+  }
+  fileSize := info.Size()
+  if len(expected) == 0 && fileSize == 0 {
+    return true, true
+  }
+  bufPtr := fileMatchBufPool.Get().(*[]byte)
+  buf := *bufPtr
+  defer fileMatchBufPool.Put(bufPtr)
+
+  n, readErr := io.ReadFull(f, buf)
+  if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+    return false, false
+  }
+  if n >= 2 && ((buf[0] == 0xFF && buf[1] == 0xFE) || (buf[0] == 0xFE && buf[1] == 0xFF)) {
+    return false, false
+  }
+  chunk := buf[:n]
+  expectedDiskSize := int64(len(expected))
+  if n >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF {
+    chunk = buf[3:n]
+    expectedDiskSize += 3
+  }
+  if fileSize != expectedDiskSize {
+    return false, true
+  }
+  if len(chunk) > len(expected) || !bytesEqualString(chunk, expected[:len(chunk)]) {
+    return false, true
+  }
+  offset := len(chunk)
+  for readErr == nil {
+    n, readErr = io.ReadFull(f, buf)
+    if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+      return false, false
+    }
+    if n > 0 {
+      if offset+n > len(expected) || !bytesEqualString(buf[:n], expected[offset:offset+n]) {
+        return false, true
+      }
+      offset += n
+    }
+  }
+  return offset == len(expected), true
+}
+
+// MatchFileText checks whether fs.ReadFile(path) currently equals expected
+// without allocating a throwaway string copy when fs implements
+// FileTextMatcher or is the base OS VFS.
+//
+// @evidence contracts/common.md#principled-implementation Delegates to FileTextMatcher wrappers or direct OS streaming comparison and declines unhandled filesystems cleanly.
+// @evidence contracts/common.md#clear-and-simple-design One dispatch helper keeps wrapper forwarding and base-OS matching in one place.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Unrecognized filesystems return (false, false) so callers fall back to ReadFile rather than guessing.
+// @evidence contracts/common.md#meaningful-documentation Native prose states the supported fast paths and fallback contract.
+// @evidence contracts/portability.md#os-neutral-implementation Delegates OS path handling to MatchOSFileText or the supplied VFS wrapper.
+// @evidence contracts/performance.md#efficient-algorithms One interface check avoids allocating file-text strings on cache hits.
+// @evidenceExclude contracts/performance.md#reuse-equivalent-work The dispatcher owns no cache of its own.
+// @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Retains nothing across calls.
+func MatchFileText(fs innervfs.FS, path innertspath.RootedFilePath, expected string, expectedSHA256 func() string) (matched bool, handled bool) {
+  if fs == nil {
+    return false, false
+  }
+  if matcher, ok := fs.(FileTextMatcher); ok {
+    return matcher.MatchFileText(path, expected, expectedSHA256)
+  }
+  if fs == innerosvfs.FS() {
+    return MatchOSFileText(path.AsString(), expected)
+  }
+  return false, false
+}
+
 func (h *lendingHost) GetSourceFile(opts innerast.SourceFileParseOptions) *innerast.SourceFile {
   if program := h.program.Load(); program != nil {
     if file := program.GetSourceFileByPath(opts.PathKey); file != nil && file.ContentMapper() == "" && file.ParseOptions() == opts {
-      if text, ok := h.FS().ReadFile(opts.FileName); ok && text == file.Text() {
+      expected := file.Text()
+      if matched, handled := MatchFileText(h.FS(), opts.FileName, expected, func() string { return sha256HexString(expected) }); handled {
+        if matched {
+          return file
+        }
+      } else if text, ok := h.FS().ReadFile(opts.FileName); ok && text == expected {
         return file
       }
     }
@@ -237,19 +390,23 @@ func (h *lendingHost) GetSourceFile(opts innerast.SourceFileParseOptions) *inner
 // parsed and bound instead of parsing it again. The TypeScript-Go language
 // server shares files among the Programs of its projects the same way: a
 // parsed file depends only on its text and parse options, and binding reads
-// nothing else. The cache stores each live version separately and refers to it weakly. A file stays shared
-// while some Program keeps it and is dropped once none does. A file a content
-// mapper produced belongs to its project's mapper and is never shared. The
-// zero value is not ready; use NewParsedFileCache.
+// nothing else. The cache stores each live version separately and refers to
+// workspace and dependency files weakly, while keeping immutable embedded
+// bundled library files (bundled:///libs/lib.*.d.ts) strongly referenced so
+// standard libraries are not repeatedly collected and re-parsed across
+// sessions. A non-bundled file stays shared while some Program keeps it and is
+// dropped once none does. A file a content mapper produced belongs to its
+// project's mapper and is never shared. The zero value is not ready; use
+// NewParsedFileCache.
 //
 // @evidence contracts/common.md#principled-implementation A file is keyed by the parse options the compiler parsed it under, and binding takes only the file, so two Programs that request the same options and read the same text get the same tree the compiler would have built for either. Mapped files are excluded because their text comes from a per-project mapper process, not from the shared read.
 // @evidence contracts/common.md#clear-and-simple-design One cache value per process is the only state; ShareParsedFiles wraps each host over it.
 // @evidence contracts/common.md#prohibited-implementation-shortcuts No file is shared on a path match alone; every hit is proven by its current text.
-// @evidence contracts/common.md#meaningful-documentation Native prose states what is shared, why it is equivalent, the mapped-file exclusion, the weak retention and the constructor requirement.
+// @evidence contracts/common.md#meaningful-documentation Native prose states what is shared, why it is equivalent, the mapped-file exclusion, weak versus bundled retention and the constructor requirement.
 // @evidenceExclude contracts/portability.md#os-neutral-implementation The type performs no filesystem, path or process operation.
-// @evidence contracts/performance.md#efficient-algorithms Lookup takes one lock and inspects live versions of one parse key. Insertion prunes prior versions of that key. A sweep runs when the map doubles past its last live count.
-// @evidence contracts/performance.md#reuse-equivalent-work Every file parsed under the same options and text is parsed and bound once while any Program keeps it.
-// @evidence contracts/performance.md#bound-retention-and-release-resources Entries hold weak pointers, so the cache never keeps a file alive; a sweep removes entries whose file was collected, so growth periodically removes keys with no live tree.
+// @evidence contracts/performance.md#efficient-algorithms Lookup takes one lock and inspects live versions of one parse key. Insertion canonicalizes concurrent parses of identical text and prunes prior versions of that key. A sweep runs when the map doubles past its last live count.
+// @evidence contracts/performance.md#reuse-equivalent-work Every file parsed under the same options and text is parsed and bound once while any Program keeps it, and immutable bundled libraries stay shared across session lifecycles.
+// @evidence contracts/performance.md#bound-retention-and-release-resources Non-bundled entries hold weak pointers so the cache never keeps workspace or dependency files alive past their owning Programs; only the fixed, bounded set of embedded bundled library files is held strongly, and a sweep removes dead keys.
 type ParsedFileCache struct {
   mu    sync.Mutex
   files map[innerast.SourceFileParseOptions]parsedFileVersions
@@ -265,7 +422,7 @@ type ParsedFileCache struct {
 // @evidenceExclude contracts/portability.md#os-neutral-implementation The constructor performs no native operation.
 // @evidenceExclude contracts/performance.md#efficient-algorithms The constructor allocates one map.
 // @evidenceExclude contracts/performance.md#reuse-equivalent-work The constructor coordinates no shared work.
-// @evidence contracts/performance.md#bound-retention-and-release-resources The caller owns the cache; it holds no file strongly.
+// @evidence contracts/performance.md#bound-retention-and-release-resources The caller owns the cache; it holds no workspace file strongly.
 func NewParsedFileCache() *ParsedFileCache {
   return &ParsedFileCache{files: make(map[innerast.SourceFileParseOptions]parsedFileVersions)}
 }
@@ -281,10 +438,10 @@ func NewParsedFileCache() *ParsedFileCache {
 // @evidence contracts/common.md#clear-and-simple-design One host wrapper keeps reuse beside the compiler's own GetSourceFile, as LendParsedFiles does for one Program.
 // @evidence contracts/common.md#prohibited-implementation-shortcuts Every shared file is proven by its current text, not by an event, a time or the caller's report.
 // @evidence contracts/common.md#meaningful-documentation Native prose states what is taken, what is added and the in-place mutation precondition.
-// @evidence contracts/portability.md#os-neutral-implementation The text is read through host's own filesystem, the read the compiler's host makes, and the key is the compiler's own parse options.
-// @evidence contracts/performance.md#efficient-algorithms A cached file costs one lookup and one read of its text; only a file whose text or options changed, or that no Program keeps, is parsed.
-// @evidence contracts/performance.md#reuse-equivalent-work Each file parsed once serves every Program built over the cache while one of them keeps it.
-// @evidence contracts/performance.md#bound-retention-and-release-resources The wrapper keeps host and cache; the files belong to the Programs that took them.
+// @evidence contracts/portability.md#os-neutral-implementation The text is verified through host's own filesystem, the read the compiler's host makes, and the key is the compiler's own parse options.
+// @evidence contracts/performance.md#efficient-algorithms A cached file costs one lookup and one zero-allocation text verification when the filesystem supports FileTextMatcher; misses read and parse at most once.
+// @evidence contracts/performance.md#reuse-equivalent-work Each file parsed once serves every Program built over the cache while one of them keeps it, and immutable bundled libraries stay shared across sessions.
+// @evidence contracts/performance.md#bound-retention-and-release-resources The wrapper keeps host and cache; non-bundled files belong to the Programs that took them.
 func ShareParsedFiles(cache *ParsedFileCache, host innercompiler.CompilerHost) innercompiler.CompilerHost {
   return &sharingHost{CompilerHost: host, cache: cache}
 }
@@ -297,31 +454,98 @@ type sharingHost struct {
 
 func (h *sharingHost) GetSourceFile(opts innerast.SourceFileParseOptions) *innerast.SourceFile {
   versions := h.cache.lookup(opts)
-  latest := versions.latest.Value()
+  latest := versions.latest.sourceFile()
   if latest != nil || len(versions.older) != 0 {
-    if text, ok := h.FS().ReadFile(opts.FileName); ok {
-      if latest != nil && text == latest.Text() {
-        return latest
-      }
-      for _, entry := range versions.older {
-        if file := entry.Value(); file != nil && text == file.Text() {
-          return file
+    fs := h.FS()
+    if latest != nil {
+      expected := latest.Text()
+      if matched, handled := MatchFileText(fs, opts.FileName, expected, func() string { return versions.latest.sha256(expected) }); handled {
+        if matched {
+          return latest
         }
+        for _, entry := range versions.older {
+          if file := entry.sourceFile(); file != nil {
+            olderText := file.Text()
+            if olderMatched, olderHandled := MatchFileText(fs, opts.FileName, olderText, func() string { return entry.sha256(olderText) }); olderHandled && olderMatched {
+              return file
+            }
+          }
+        }
+        // Fast matcher proved none of the cached versions match without
+        // allocating a string copy; fall through to a single host read+parse.
+        goto miss
       }
     }
+    // Fallback for filesystems that do not support zero-allocation matching:
+    // read once, compare against all live versions, and parse the already-read
+    // text on miss so the file is never read twice.
+    text, ok := fs.ReadFile(opts.FileName)
+    if !ok {
+      return nil
+    }
+    if latest != nil && text == latest.Text() {
+      return latest
+    }
+    for _, entry := range versions.older {
+      if file := entry.sourceFile(); file != nil && text == file.Text() {
+        return file
+      }
+    }
+    file := innerparser.ParseSourceFile(opts, text, innercore.EnsureScriptKindFromFileName(opts.FileName))
+    if file != nil && file.ContentMapper() == "" && file.ParseOptions() == opts {
+      return h.cache.store(opts, file)
+    }
+    return file
   }
+miss:
   file := h.CompilerHost.GetSourceFile(opts)
   if file != nil && file.ContentMapper() == "" && file.ParseOptions() == opts {
-    h.cache.store(opts, file)
+    return h.cache.store(opts, file)
   }
   return file
+}
+
+// cachedSourceFile pairs a SourceFile reference with a lazily memoized SHA-256
+// digest of its text. Only immutable embedded bundled libraries hold a strong
+// pointer; all other files use weak pointers so GC reclaims them once no
+// Program references them.
+type cachedSourceFile struct {
+  file       weak.Pointer[innerast.SourceFile]
+  strong     *innerast.SourceFile
+  sha256Once sync.Once
+  sha256Hex  string
+}
+
+func newCachedSourceFile(opts innerast.SourceFileParseOptions, file *innerast.SourceFile) *cachedSourceFile {
+  entry := &cachedSourceFile{file: weak.Make(file)}
+  if innerbundled.IsBundled(opts.FileName.AsString()) {
+    entry.strong = file
+  }
+  return entry
+}
+
+func (e *cachedSourceFile) sourceFile() *innerast.SourceFile {
+  if e == nil {
+    return nil
+  }
+  if e.strong != nil {
+    return e.strong
+  }
+  return e.file.Value()
+}
+
+func (e *cachedSourceFile) sha256(text string) string {
+  e.sha256Once.Do(func() {
+    e.sha256Hex = sha256HexString(text)
+  })
+  return e.sha256Hex
 }
 
 // Keep the usual single live version inline. Older slices stay immutable so
 // readers can verify text after dropping the cache lock.
 type parsedFileVersions struct {
-  latest weak.Pointer[innerast.SourceFile]
-  older  []weak.Pointer[innerast.SourceFile]
+  latest *cachedSourceFile
+  older  []*cachedSourceFile
 }
 
 func (c *ParsedFileCache) lookup(opts innerast.SourceFileParseOptions) parsedFileVersions {
@@ -330,32 +554,42 @@ func (c *ParsedFileCache) lookup(opts innerast.SourceFileParseOptions) parsedFil
   return c.files[opts]
 }
 
-func (c *ParsedFileCache) store(opts innerast.SourceFileParseOptions, file *innerast.SourceFile) {
+func (c *ParsedFileCache) store(opts innerast.SourceFileParseOptions, file *innerast.SourceFile) *innerast.SourceFile {
   c.mu.Lock()
   defer c.mu.Unlock()
   previous := c.files[opts]
-  next := parsedFileVersions{latest: weak.Make(file)}
-  if previous.latest == next.latest {
-    return
+  if prevFile := previous.latest.sourceFile(); prevFile != nil {
+    if prevFile == file || prevFile.Text() == file.Text() {
+      return prevFile
+    }
   }
-  if previous.latest.Value() != nil {
+  for _, entry := range previous.older {
+    if prevFile := entry.sourceFile(); prevFile != nil {
+      if prevFile == file || prevFile.Text() == file.Text() {
+        return prevFile
+      }
+    }
+  }
+  next := parsedFileVersions{latest: newCachedSourceFile(opts, file)}
+  if previous.latest.sourceFile() != nil {
     next.older = append(next.older, previous.latest)
   }
   for _, entry := range previous.older {
-    if entry != next.latest && entry.Value() != nil {
+    if entry.sourceFile() != nil {
       next.older = append(next.older, entry)
     }
   }
   c.files[opts] = next
   if len(c.files) < 2*max(c.live, 1024) {
-    return
+    return file
   }
   for key, versions := range c.files {
-    if versions.latest.Value() == nil && !slices.ContainsFunc(versions.older, func(entry weak.Pointer[innerast.SourceFile]) bool { return entry.Value() != nil }) {
+    if versions.latest.sourceFile() == nil && !slices.ContainsFunc(versions.older, func(entry *cachedSourceFile) bool { return entry.sourceFile() != nil }) {
       delete(c.files, key)
     }
   }
   c.live = len(c.files)
+  return file
 }
 
 // ProgramCaseSensitivity reports the case policy the Program compares file
@@ -496,6 +730,34 @@ func ResolveModuleName(program *innercompiler.Program, moduleName string, contai
 //
 //go:linkname programNewResolver github.com/microsoft/TypeScript/tsc/internal/compiler.(*Program).newResolver
 func programNewResolver(program *innercompiler.Program) *innermodule.DefaultResolver
+
+// ResetCheckerPool replaces program's checker pool with a fresh, uninitialized
+// lazy built-in checker pool so the Go garbage collector can reclaim every
+// live TypeChecker and its semantic caches while retaining the Program's
+// parsed files, module resolutions, and compiler options. Subsequent checker
+// or diagnostic calls lazily construct a fresh checker with identical behavior
+// (including global diagnostics). Callers must not access any previously
+// acquired checker from program concurrently with or after ResetCheckerPool.
+//
+// @evidence contracts/common.md#principled-implementation Links unmodified upstream Program.initCheckerPool with nil factories to reinstall the lazy built-in checkerPool, preserving compilerCheckerPool and global diagnostics.
+// @evidence contracts/common.md#clear-and-simple-design One bridge function and one private linkname keep checker-pool reclamation inside the compiler bridge.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Uses unmodified upstream initCheckerPool rather than patching checker internals or replacing the pool with an external pool that drops global diagnostics; shim_audit validates the linkname signature.
+// @evidence contracts/common.md#meaningful-documentation Native prose states what is reclaimed, what is preserved, lazy reconstruction and the concurrency precondition.
+// @evidenceExclude contracts/portability.md#os-neutral-implementation Performs in-memory pointer replacement with no native filesystem or process operation.
+// @evidenceExclude contracts/performance.md#efficient-algorithms Replaces two pool pointers with a tiny uninitialized lazy pool struct.
+// @evidence contracts/performance.md#reuse-equivalent-work Parsed ASTs, bindings and module resolutions remain intact for subsequent checks after checker reclamation.
+// @evidence contracts/performance.md#bound-retention-and-release-resources Releases the Program's references to live Checker instances so idle Sessions can return hundreds of megabytes of semantic cache heap to the runtime.
+func ResetCheckerPool(program *innercompiler.Program) {
+  if program == nil {
+    return
+  }
+  programInitCheckerPool(program, nil, nil)
+}
+
+// programInitCheckerPool is the Program's unexported checker-pool initializer.
+//
+//go:linkname programInitCheckerPool github.com/microsoft/TypeScript/tsc/internal/compiler.(*Program).initCheckerPool
+func programInitCheckerPool(program *innercompiler.Program, create func(*innercompiler.Program) innercompiler.CheckerPool, assign func([]*innerast.SourceFile) []int)
 
 // SourceFileForResolvedModule returns the Program's source file for resolved,
 // following a package redirect, or nil when the Program holds none. resolved

@@ -1,6 +1,7 @@
 package driver
 
 import (
+  shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
   shimtspath "github.com/microsoft/typescript-go/shim/tspath"
   "github.com/microsoft/typescript-go/shim/vfs"
 )
@@ -111,6 +112,24 @@ func (o *OverlayFS) ReadFile(path shimtspath.RootedFilePath) (string, bool) {
     return content, true
   }
   return o.FS.ReadFile(path)
+}
+
+// MatchFileText compares an active in-memory override directly without
+// allocating, or delegates non-overridden paths to the underlying filesystem.
+//
+// @evidence contracts/common.md#principled-implementation Overridden buffers are matched against their live in-memory text; absent overrides delegate to the inner filesystem without bypassing it.
+// @evidence contracts/common.md#clear-and-simple-design One override map check precedes delegation through shimcompiler.MatchFileText.
+// @evidence contracts/common.md#prohibited-implementation-shortcuts Active overrides never fall through to stale disk state.
+// @evidence contracts/common.md#meaningful-documentation Native prose states override precedence and delegation.
+// @evidence contracts/portability.md#os-neutral-implementation Canonical lookup uses the captured inner case policy.
+// @evidence contracts/performance.md#efficient-algorithms Override comparison is a direct in-memory string equality check; non-overridden paths avoid throwaway string copies when the inner FS supports MatchFileText.
+// @evidenceExclude contracts/performance.md#reuse-equivalent-work This matcher checks live state without adding a cache.
+// @evidenceExclude contracts/performance.md#bound-retention-and-release-resources Retains no state beyond existing overlay buffers.
+func (o *OverlayFS) MatchFileText(path shimtspath.RootedFilePath, expected string, expectedSHA256 func() string) (bool, bool) {
+  if content, ok := o.overrides[o.key(string(path))]; ok {
+    return content == expected, true
+  }
+  return shimcompiler.MatchFileText(o.FS, path, expected, expectedSHA256)
 }
 
 // FileExists treats a supplied override as present and delegates other paths.
